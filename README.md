@@ -342,8 +342,8 @@ config/pipeline.toml` (`--dry-run` only lists which runs have masks; `--overwrit
 registered runs before doing anything, extracts every run whose `run-XX/<cellpose_seg>`
 exists, and keeps runs already extracted from the same masks. It exits with an error if no
 run has masks (before writing anything), or if any run with masks got no traces (`failed`,
-`incomplete run` or `other extraction`); runs without masks are only listed. On the cluster, one job per mouse, from the repo
-folder:
+`incomplete run` or `other extraction`); runs without masks are only listed. On the
+cluster, one job per mouse, from the repo folder:
 
 ```
 mkdir -p slurm_logs

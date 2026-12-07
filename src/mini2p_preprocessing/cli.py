@@ -471,11 +471,11 @@ def export_means_main(argv: list[str] | None = None) -> None:
 def extract_batch_main(argv: list[str] | None = None) -> None:
     """Extract every run of [exports] run_subdir from its [batch] cellpose_seg masks."""
     from .cellpose_batch import (
-        NOT_EXTRACTED,
         check_masks,
         extract_request,
         format_report,
         load_request,
+        runs_not_extracted,
         write_request_review_pdf,
         write_request_summary,
     )
@@ -519,7 +519,7 @@ def extract_batch_main(argv: list[str] | None = None) -> None:
     summary = write_request_summary(rows, request)
     print("Saved:", summary)
     print("Saved:", write_request_review_pdf(rows, request))
-    not_extracted = [r for r in rows if r["status"] in NOT_EXTRACTED]
+    not_extracted = runs_not_extracted(rows, checks)
     if not_extracted:
         raise SystemExit(f"{len(not_extracted)} run(s) with masks got no traces; see {summary}")
 

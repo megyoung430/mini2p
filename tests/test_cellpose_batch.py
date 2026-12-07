@@ -255,6 +255,27 @@ def test_an_unfinished_batch_run_with_masks_fails_the_command(derivatives, tmp_p
         run_command("--config", batch_config(tmp_path, subject_dir))
 
 
+def test_an_unfinished_batch_run_without_masks_does_not_fail_the_command(derivatives, tmp_path,
+                                                                         capsys):  # fmt: skip
+    subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()
+    variant_dir = planes["run-02"].parents[4] / VARIANT  # run-02 has no masks
+    (variant_dir / MANIFEST_NAME).write_text(json.dumps({"source_tiff": "x.tif",
+                                                         "status": "running"}))  # fmt: skip
+    run_command("--config", batch_config(tmp_path, subject_dir), "--dry-run")
+    assert "ses-1 run-02: no masks, but batch run running (skipped)" in capsys.readouterr().out
+    run_command("--config", batch_config(tmp_path, subject_dir))
+    assert "ses-1 run-02: incomplete run" in capsys.readouterr().out
+
+
+def test_a_config_without_exports_is_refused(tmp_path, capsys):
+    config = tmp_path / "pipeline.toml"
+    config.write_text('[distortion]\nmode = "off"\n')
+    with pytest.raises(SystemExit) as stop:
+        run_command("--config", config)
+    assert stop.value.code == 2 and "has no [exports] table" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

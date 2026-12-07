@@ -29,7 +29,14 @@ from .config import (
     variant_dir_of,
 )
 from .contrast import scale_contrast
-from .exports import Contrast, ExportSettings, RunPlane, find_run_planes, require_run_count
+from .exports import (
+    Contrast,
+    ExportSettings,
+    RunPlane,
+    export_settings_from_toml,
+    find_run_planes,
+    require_run_count,
+)
 from .extraction import (
     EXTRACTION_RECORD,
     ExtractionRefused,
@@ -112,6 +119,16 @@ def source_mismatch(plane_source: Path | None, mask_source: Path | None) -> str 
 # ---- I/O: one run, all runs --------------------------------------------------------
 
 
+def unfinished_batch_status(variant_dir: Path) -> str | None:
+    """The batch status of a variant whose manifest says it is not complete (e.g.
+    ``running``, ``interrupted``), else None."""
+    plane_run = read_existing_run(variant_dir)
+    if plane_run is None or plane_run.evidence != "manifest":
+        return None
+    status = plane_run.metadata.get("status")
+    return None if status in (None, "complete") else status
+
+
 def _read_record(plane_dir: Path) -> dict | None:
     path = Path(plane_dir) / EXTRACTION_RECORD
     return json.loads(path.read_text()) if path.is_file() else None
@@ -130,10 +147,9 @@ def extract_run(
     else (a bug, out of memory) is raised."""
     row = {**row, "seg_file": str(seg_file), "mask_image": str(mask_image)}
     plane_run = read_existing_run(variant_dir_of(plane_dir))
-    if plane_run is not None and plane_run.evidence == "manifest":
-        status = plane_run.metadata.get("status")
-        if status not in (None, "complete"):
-            return {**row, "status": "incomplete run", "error": f"batch status {status}"}
+    unfinished = unfinished_batch_status(variant_dir_of(plane_dir))
+    if unfinished is not None:
+        return {**row, "status": "incomplete run", "error": f"batch status {unfinished}"}
     if not seg_file.is_file():
         return {**row, "status": "no masks"}
     if not mask_image.is_file():
@@ -295,7 +311,7 @@ def load_request(config: Path) -> ConfigRequest:
         document = tomllib.load(handle)
     if "exports" not in document:
         raise ValueError(f"{config} has no [exports] table")
-    exports = ExportSettings.model_validate(document["exports"])
+    exports = export_settings_from_toml(document)
     batch = batch_settings_from_toml(document, config)
     settings = settings_from_toml(document)
     try:
@@ -318,25 +334,37 @@ class MaskCheck:
     mask_image: Path
     seg_found: bool
     image_found: bool
+    unfinished: str | None  # the batch status of a run not yet complete
 
     @property
     def state(self) -> str:
-        if not self.seg_found:
-            return "no masks"
-        return "masks" if self.image_found else "masks, but no mask image (will fail)"
+        found = "masks" if self.seg_found else "no masks"
+        if self.unfinished is not None:
+            return f"{found}, but batch run {self.unfinished} (skipped)"
+        if self.seg_found and not self.image_found:
+            return "masks, but no mask image (will fail)"
+        return found
 
 
 def check_masks(request: ConfigRequest) -> list[MaskCheck]:
-    """Whether each run of *request* has ``run-XX/<cellpose_seg>`` and the image they were
-    drawn on, ``run-XX/<cellpose_image>``. Extraction checks more (an unfinished batch run,
-    masks from another TIFF, an earlier extraction from other masks)."""
+    """Whether each run of *request* has ``run-XX/<cellpose_seg>``, the image they were drawn
+    on (``run-XX/<cellpose_image>``) and a finished batch run. Extraction checks more (masks
+    from another TIFF, an earlier extraction from other masks)."""
     checks = []
     for run in request.runs:
-        run_dir = run_dir_of(variant_dir_of(run.plane_dir))
+        variant_dir = variant_dir_of(run.plane_dir)
+        run_dir = run_dir_of(variant_dir)
         seg, image = run_dir / request.batch.cellpose_seg, run_dir / request.batch.cellpose_image
         checks.append(MaskCheck(run.session, run.run_name, seg, image, seg.is_file(),
-                                image.is_file()))  # fmt: skip
+                                image.is_file(), unfinished_batch_status(variant_dir)))  # fmt: skip
     return checks
+
+
+def runs_not_extracted(rows: list[dict], checks: list[MaskCheck]) -> list[dict]:
+    """The rows of runs that had masks (as *checks* found them) but got no traces."""
+    with_masks = {(c.session, c.run) for c in checks if c.seg_found}
+    return [r for r in rows
+            if r["status"] in NOT_EXTRACTED and (r["session"], r["run"]) in with_masks]  # fmt: skip
 
 
 def extract_request(request: ConfigRequest, overwrite: bool = False) -> list[dict]:
