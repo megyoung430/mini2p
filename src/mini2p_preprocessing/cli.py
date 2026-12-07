@@ -2,7 +2,9 @@
 
 ``mini2p-preprocess --config ... --input ... --output-dir ...`` runs phase correction,
 distortion correction and registration; ``mini2p-extract --config ... --plane-dir ...
---seg ...`` extracts fluorescence from Cellpose masks into a Suite2p plane folder;
+--seg ...`` extracts fluorescence from Cellpose masks into a Suite2p plane folder, and
+``mini2p-extract-batch --config ...`` does so for every run of the config's batch that has
+its masks;
 ``mini2p-movie --config ...`` writes the movies of a run's preprocessing stages set in the
 config's ``[movies]`` section (any setting can be overridden, e.g. ``--session 224``);
 ``mini2p-natex --config ... --plane-dir ...`` runs NATEX's calcium processing on a plane;
@@ -464,6 +466,48 @@ def export_means_main(argv: list[str] | None = None) -> None:
         print("Saved:", write_high_resolution_pdf(
             runs, high_res, exports.contrast, f"Mini2P high-resolution mean images, {label}",
             dpi=exports.high_resolution_dpi, overwrite=exports.pdf_overwrite))  # fmt: skip
+
+
+def extract_batch_main(argv: list[str] | None = None) -> None:
+    """Extract every run of [exports] run_subdir from its [batch] cellpose_seg masks."""
+    from .cellpose_batch import check_masks_from_config, extract_from_config, format_report
+
+    parser = argparse.ArgumentParser(
+        description="For every registered run of [exports] run_subdir in the session range "
+        "that has its Cellpose masks (run-XX/<[batch] cellpose_seg>, drawn on "
+        "<cellpose_image>): align the masks onto the run's mean image and extract stat, F, "
+        "Fneu, iscell, spks and the red traces into its suite2p/plane0 (as the batch "
+        "notebook's extraction cell); then a summary and a mask-alignment PDF in the subject "
+        "folder. Runs extracted before from the same masks and settings are kept."
+    )
+    parser.add_argument("--config", type=Path, required=True,
+                        help="pipeline TOML with [exports] and [batch]")  # fmt: skip
+    parser.add_argument("--dry-run", action="store_true",
+                        help="only list which runs have masks; extract nothing")  # fmt: skip
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="also replace extractions, including ones from other masks",
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    try:  # the runs and masks are checked before anything is extracted
+        checks = check_masks_from_config(args.config)
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError) as error:
+        parser.error(str(error))
+    found = [c for c in checks if c.found]
+    print(f"{len(found)} of {len(checks)} runs have masks")
+    if args.dry_run:
+        for c in checks:
+            print(f"  ses-{c.session} {c.run}: {'masks' if c.found else 'no masks'} {c.seg_file}")
+        return
+    result = extract_from_config(args.config, args.overwrite)
+    print(format_report(result.rows))
+    print("Saved:", result.summary)
+    print("Saved:", result.review_pdf)
+    failed = [r for r in result.rows if r["status"] == "failed"]
+    if failed:
+        raise SystemExit(f"{len(failed)} run(s) failed; see {result.summary}")
 
 
 if __name__ == "__main__":

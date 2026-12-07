@@ -336,6 +336,19 @@ Steps 1 and 2 also run without the notebook, e.g. on the cluster after an array 
    `mask_alignment_<label>.pdf`, one page per run with the masks as segmented and as
    shifted onto the variant's mean image.
 
+Steps 3 and 4 also run without the notebook: `uv run mini2p-extract-batch --config
+config/pipeline.toml` (`--dry-run` only lists which runs have masks; `--overwrite` as
+`EXTRACT_OVERWRITE`). It needs `[exports] expected_runs` registered runs, extracts every run
+whose `run-XX/<cellpose_seg>` exists, keeps runs already extracted from the same masks, and
+exits with an error if any run failed. On the cluster, one job per mouse, from the repo
+folder:
+
+```
+mkdir -p slurm_logs
+MINI2P_ENV=<env> sbatch scripts/slurm/extract_cellpose.sh config/pipeline_MY_71_R.toml
+MINI2P_ENV=<env> sbatch scripts/slurm/extract_cellpose.sh config/pipeline_MY_72_L.toml
+```
+
 ### Movies
 
 `mini2p-movie` writes greyscale MP4s (H.264, which PowerPoint, Keynote and QuickTime play) of

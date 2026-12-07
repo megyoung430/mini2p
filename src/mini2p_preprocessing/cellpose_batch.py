@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,10 +18,17 @@ import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
 from .alignment import load_reference_image
-from .batch import read_existing_run
-from .config import VARIANTS, MotionSource, PipelineSettings, run_dir_of, variant_dir_of
+from .batch import load_batch_settings, read_existing_run
+from .config import (
+    VARIANTS,
+    MotionSource,
+    PipelineSettings,
+    load_settings,
+    run_dir_of,
+    variant_dir_of,
+)
 from .contrast import scale_contrast
-from .exports import Contrast, find_run_planes, require_run_count
+from .exports import Contrast, find_run_planes, load_export_settings, require_run_count
 from .extraction import (
     EXTRACTION_RECORD,
     ExtractionRefused,
@@ -218,6 +226,107 @@ def extract_all(
         log.info("ses-%d %s %s: %s", run.session, run.run_name, variant, rows[-1]["status"])
         progress.step_done()
     return rows
+
+
+@dataclass(frozen=True)
+class MaskCheck:
+    """Whether one registered run has its Cellpose masks yet."""
+
+    session: int
+    run: str
+    seg_file: Path
+
+    @property
+    def found(self) -> bool:
+        return self.seg_file.is_file()
+
+
+def check_masks(
+    subject_dir: Path,
+    first_session: int,
+    last_session: int,
+    variant: str,
+    seg_relative: str,
+    expected_runs: int,
+    alignment: MotionSource = "auto",
+) -> list[MaskCheck]:
+    """Every registered ``run-XX/<variant>`` plane in the session range and whether
+    ``run-XX/<seg_relative>`` exists, without extracting anything.
+
+    Raises:
+        ValueError: If *variant* is not a variant, or the run count is not *expected_runs*.
+    """
+    if variant not in VARIANTS:
+        raise ValueError(f"variant must be one of {VARIANTS}, not {variant!r}")
+    runs = find_run_planes(subject_dir, first_session, last_session, variant, alignment)
+    require_run_count(runs, expected_runs)
+    return [
+        MaskCheck(
+            run.session, run.run_name, run_dir_of(variant_dir_of(run.plane_dir)) / seg_relative
+        )  # fmt: skip
+        for run in sorted(runs, key=lambda r: (r.session, r.run))
+    ]
+
+
+def check_masks_from_config(config: Path) -> list[MaskCheck]:
+    """:func:`check_masks` for the runs and masks a pipeline config's ``[exports]`` and
+    ``[batch]`` name."""
+    exports, batch = load_export_settings(config), load_batch_settings(config)
+    return check_masks(exports.subject_dir, exports.session_first, exports.session_last,
+                       exports.run_subdir, batch.cellpose_seg, exports.expected_runs,
+                       exports.alignment)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class ConfigExtraction:
+    rows: list[dict]
+    summary: Path  # cellpose_extraction_summary_<label>.json
+    review_pdf: Path  # mask_alignment_<label>.pdf
+
+
+def extract_from_config(config: Path, overwrite: bool = False) -> ConfigExtraction:
+    """Extract every run of ``[exports] run_subdir`` in the session range from the masks
+    ``[batch] cellpose_seg`` names, with the fluorescence QC plots if ``[batch] save_qc``;
+    then write the summary and the mask-alignment PDF (rebuilt from the records, so
+    replaced) in the subject folder."""
+    exports, batch = load_export_settings(config), load_batch_settings(config)
+    rows = extract_all(
+        exports.subject_dir, exports.session_first, exports.session_last, exports.run_subdir,
+        batch.cellpose_seg, batch.cellpose_image, load_settings(config), exports.expected_runs,
+        overwrite, exports.alignment, qc_contrast=exports.contrast if batch.save_qc else None,
+    )  # fmt: skip
+    label = exports.session_label
+    summary = write_extraction_summary(
+        rows, exports.subject_dir / f"cellpose_extraction_summary_{label}.json"
+    )
+    review_pdf = write_mask_alignment_pdf(
+        rows, exports.subject_dir / f"mask_alignment_{label}.pdf", exports.contrast,
+        f"Cellpose masks on registered mean images, {label}", overwrite=True,
+    )  # fmt: skip
+    return ConfigExtraction(rows, summary, review_pdf)
+
+
+def format_report(rows: list[dict]) -> str:
+    """The summary table, then the runs that need a look: fluorescence QC not saved, no
+    traces written from their masks, masks not checked against the run's TIFF."""
+    lines = [format_summary(rows)]
+    for r in rows:
+        if r.get("fluorescence_qc", "saved") != "saved":  # traces written; QC plots missing
+            lines.append(f"Fluorescence QC for {_name(r)}: {r['fluorescence_qc']}")
+    attention = [r for r in rows if r["status"] in ATTENTION]
+    if attention:
+        lines.append(
+            f"\n{len(attention)} run(s) NEED ATTENTION (no traces written from these masks):"
+        )
+        lines += [f"  {_name(r)}: {r['status']}" for r in attention]
+    unverified = [_name(r) for r in rows if r["source_check"] == "unverified"]
+    if unverified:  # run-XX/ has no record of its TIFF, so a run-number mix-up would not show
+        lines.append("Masks not checked against the run's TIFF: " + ", ".join(unverified))
+    return "\n".join(lines)
+
+
+def _name(row: dict) -> str:
+    return f"ses-{row['session']} {row['run']}"
 
 
 def write_extraction_summary(rows: list[dict], path: Path) -> Path:
