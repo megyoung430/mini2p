@@ -9,8 +9,10 @@
 # are those of [exports] run_subdir in its session range, the masks run-XX/<[batch]
 # cellpose_seg>; the summary and mask-alignment PDF go in [exports] subject_dir. A run
 # already extracted from the same masks and settings is kept, so resubmitting after a time
-# limit or after segmenting more runs only extracts what is new. Add --overwrite after the
-# config to replace earlier extractions.
+# limit or after segmenting more runs only extracts what is new (the summary and PDF are
+# written at the end, so a job stopped at the time limit leaves only its log for them). Add
+# --overwrite after the config to replace earlier extractions. The job fails if no run has
+# masks, or if any run with masks got no traces (see the log and the summary).
 #
 #SBATCH --job-name=mini2p-extract
 #SBATCH --partition=cpu
@@ -41,4 +43,6 @@ export OMP_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CP
 export NUMEXPR_NUM_THREADS="$CPUS" NUMBA_NUM_THREADS="$CPUS" MPLBACKEND=Agg
 
 echo "$(date -Is) $(hostname) extracting from $CONFIG"
+# exec, so SLURM's signals at the time limit reach Python directly. A plane being written
+# then may keep temporary files; its earlier traces stay, and a resubmit extracts it again.
 exec "$ENV_DIR/bin/mini2p-extract-batch" --config "$CONFIG" "$@"

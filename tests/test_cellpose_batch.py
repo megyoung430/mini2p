@@ -181,11 +181,11 @@ def test_a_plane_without_a_settings_record_is_extracted_but_reported_without_qc(
     assert all("fluorescence_qc" not in r for r in rows if r["status"] != "extracted")
 
 
-def batch_config(tmp_path, subject_dir, expected_runs=3):
+def batch_config(tmp_path, subject_dir, expected_runs=3, extra=""):
     """A pipeline TOML naming the fixture's runs and masks, as a mouse's config does."""
     config = tmp_path / "pipeline.toml"
     config.write_text(
-        '[distortion]\nmode = "off"\n'
+        f'[distortion]\nmode = "off"\n{extra}'
         f'[exports]\nsubject_dir = "{subject_dir}"\nsession_first = 1\nsession_last = 1\n'
         f'expected_runs = {expected_runs}\nrun_subdir = "{VARIANT}"\n'
         f'[batch]\nraw_subject_dir = "{tmp_path / "raw"}"\n'
@@ -196,52 +196,98 @@ def batch_config(tmp_path, subject_dir, expected_runs=3):
     return config
 
 
+def run_command(*args):
+    from mini2p_preprocessing.cli import extract_batch_main
+
+    extract_batch_main([*map(str, args)])
+
+
+def nothing_written(subject_dir, planes):
+    return not any((plane / "F.npy").exists() for plane in planes.values()) and not list(
+        subject_dir.glob("cellpose_extraction_summary_*.json")
+    )
+
+
 def test_the_dry_run_lists_which_runs_have_masks_and_extracts_nothing(derivatives, tmp_path,
                                                                      capsys):  # fmt: skip
-    from mini2p_preprocessing.cli import extract_batch_main
-
     subject_dir, planes = derivatives
-    extract_batch_main(["--config", str(batch_config(tmp_path, subject_dir)), "--dry-run"])
+    (planes["run-03"].parents[4] / IMAGE).unlink()
+    run_command("--config", batch_config(tmp_path, subject_dir), "--dry-run")
     out = capsys.readouterr().out
     assert "2 of 3 runs have masks" in out
-    assert re.search(r"ses-1 run-02: no masks .*run-02/" + re.escape(SEG), out)
-    assert not any((plane / "F.npy").exists() for plane in planes.values())
-    assert not list(subject_dir.glob("cellpose_extraction_summary_*.json"))
+    assert re.search(r"ses-1 run-01: masks .*run-01/" + re.escape(SEG), out)
+    assert "ses-1 run-02: no masks" in out
+    assert "ses-1 run-03: masks, but no mask image (will fail)" in out
+    assert nothing_written(subject_dir, planes)
 
 
-def test_the_batch_command_extracts_reports_and_fails_loudly_on_a_refused_run(
+def test_a_run_with_masks_that_fails_makes_the_command_fail_after_reporting(
     derivatives, tmp_path, capsys
 ):
-    from mini2p_preprocessing.cli import extract_batch_main
-
     subject_dir, planes = derivatives
-    with pytest.raises(SystemExit, match="1 run\\(s\\) failed"):
-        extract_batch_main(["--config", str(batch_config(tmp_path, subject_dir))])
+    with pytest.raises(SystemExit, match="1 run\\(s\\) with masks got no traces"):
+        run_command("--config", batch_config(tmp_path, subject_dir))
     out = capsys.readouterr().out
     assert (planes["run-01"] / "F.npy").is_file() and not (planes["run-03"] / "F.npy").exists()
     assert "2 run(s) NEED ATTENTION" in out and "ses-1 run-02: no masks" in out
+    assert "Masks not checked against the run's TIFF: ses-1 run-01, ses-1 run-03" in out
     summary = next(subject_dir.glob("cellpose_extraction_summary_*.json"))
-    assert json.loads(summary.read_text())["counts"] == {"extracted": 1, "failed": 1,
-                                                          "no masks": 1}  # fmt: skip
+    counts = json.loads(summary.read_text())["counts"]
+    assert counts == {"extracted": 1, "failed": 1, "no masks": 1}
     assert next(subject_dir.glob("mask_alignment_*.pdf")).stat().st_size > 0
 
 
-def test_the_batch_command_checks_the_run_count_before_extracting(derivatives, tmp_path,
-                                                                 capsys):  # fmt: skip
-    from mini2p_preprocessing.cli import extract_batch_main
-
+def test_runs_without_masks_alone_do_not_fail_the_command(derivatives, tmp_path, capsys):
     subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()  # not segmented yet
+    run_command("--config", batch_config(tmp_path, subject_dir))
+    assert "1 of 3 runs have masks" in capsys.readouterr().out
+    assert (planes["run-01"] / "F.npy").is_file()
+
+
+def test_an_unfinished_batch_run_with_masks_fails_the_command(derivatives, tmp_path):
+    subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()
+    variant_dir = planes["run-01"].parents[4] / VARIANT
+    (variant_dir / MANIFEST_NAME).write_text(json.dumps({"source_tiff": "x.tif",
+                                                         "status": "running"}))  # fmt: skip
+    with pytest.raises(SystemExit, match="1 run\\(s\\) with masks got no traces"):
+        run_command("--config", batch_config(tmp_path, subject_dir))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"expected_runs": 4}, "Expected 4 runs but found 3"),
+        ({"extra": "[fluorescence]\nnot_a_setting = 1\n"}, "not_a_setting"),
+    ],
+)
+def test_a_wrong_config_is_refused_before_anything_even_in_a_dry_run(
+    derivatives, tmp_path, capsys, change, message
+):
+    subject_dir, planes = derivatives
+    for extra_args in ([], ["--dry-run"]):
+        with pytest.raises(SystemExit) as stop:
+            run_command("--config", batch_config(tmp_path, subject_dir, **change), *extra_args)
+        assert stop.value.code == 2 and message in capsys.readouterr().err
+    assert nothing_written(subject_dir, planes)
+
+
+def test_no_run_with_masks_is_refused_before_writing_anything(derivatives, tmp_path, capsys):
+    subject_dir, planes = derivatives
+    config = batch_config(tmp_path, subject_dir)
+    config.write_text(config.read_text().replace(SEG, "suite2p/plane0/typo_seg.npy"))
     with pytest.raises(SystemExit) as stop:
-        extract_batch_main(["--config", str(batch_config(tmp_path, subject_dir, 4))])
-    assert stop.value.code == 2 and "Expected 4 runs but found 3" in capsys.readouterr().err
-    assert not any((plane / "F.npy").exists() for plane in planes.values())
+        run_command("--config", config)
+    assert stop.value.code == 2 and "no run has masks" in capsys.readouterr().err
+    assert nothing_written(subject_dir, planes)
 
 
-def test_the_config_extraction_matches_extract_all(derivatives, tmp_path):
-    from mini2p_preprocessing.cellpose_batch import extract_from_config
+def test_the_config_request_extracts_what_extract_all_does(derivatives, tmp_path):
+    from mini2p_preprocessing.cellpose_batch import extract_request, load_request
 
     subject_dir, _ = derivatives
-    result = extract_from_config(batch_config(tmp_path, subject_dir))
-    assert [r["status"] for r in result.rows] == ["extracted", "no masks", "failed"]
-    again = extract(subject_dir)  # what the notebook's cell did by hand
-    assert [r["status"] for r in again] == ["existing", "no masks", "failed"]
+    by_config = extract_request(load_request(batch_config(tmp_path, subject_dir)), overwrite=True)
+    by_hand = extract(subject_dir, overwrite=True)  # what the notebook's cell did before
+    fields = ("run", "status", "dy", "dx", "n_rois", "source_check")
+    assert [[r[f] for f in fields] for r in by_config] == [[r[f] for f in fields] for r in by_hand]

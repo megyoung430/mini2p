@@ -338,9 +338,11 @@ Steps 1 and 2 also run without the notebook, e.g. on the cluster after an array 
 
 Steps 3 and 4 also run without the notebook: `uv run mini2p-extract-batch --config
 config/pipeline.toml` (`--dry-run` only lists which runs have masks; `--overwrite` as
-`EXTRACT_OVERWRITE`). It needs `[exports] expected_runs` registered runs, extracts every run
-whose `run-XX/<cellpose_seg>` exists, keeps runs already extracted from the same masks, and
-exits with an error if any run failed. On the cluster, one job per mouse, from the repo
+`EXTRACT_OVERWRITE`). It checks the whole config and needs `[exports] expected_runs`
+registered runs before doing anything, extracts every run whose `run-XX/<cellpose_seg>`
+exists, and keeps runs already extracted from the same masks. It exits with an error if no
+run has masks (before writing anything), or if any run with masks got no traces (`failed`,
+`incomplete run` or `other extraction`); runs without masks are only listed. On the cluster, one job per mouse, from the repo
 folder:
 
 ```
