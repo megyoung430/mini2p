@@ -54,15 +54,28 @@ def shift_image(image: np.ndarray, dy: int, dx: int, fill: float | int) -> np.nd
     return out
 
 
-def _prepare(image: np.ndarray, background_sigma_px: float) -> np.ndarray:
-    """Remove slow background (vignetting, neuropil glow), unit variance, tapered edges."""
-    image = np.asarray(image, dtype=np.float64)
-    detail = image - gaussian_filter(image, background_sigma_px)
-    std = detail.std()
+def _prepare(
+    image: np.ndarray, background_sigma_px: float, valid: np.ndarray | None = None
+) -> np.ndarray:
+    """Remove slow background (vignetting, neuropil glow), unit variance, tapered edges;
+    pixels outside *valid* (default none) are zero, so a crop's edge adds no structure."""
+    detail = _detail(image, background_sigma_px, valid)
+    inside = np.isfinite(detail)
+    std = detail[inside].std() if inside.any() else 0.0
     if not np.isfinite(std) or std == 0:
         raise ValueError("Image has no structure to register (constant or blank)")
-    window = np.outer(np.hanning(image.shape[0]), np.hanning(image.shape[1]))
-    return (detail - detail.mean()) / std * window
+    return np.where(inside, (detail - detail[inside].mean()) / std, 0.0) * _taper(inside)
+
+
+def _taper(inside: np.ndarray) -> np.ndarray:
+    """A Hann window over the bounding box of *inside* (all of it: the whole frame), zero
+    outside, so a crop is tapered at its own edges rather than at the frame's."""
+    rows, cols = np.flatnonzero(inside.any(axis=1)), np.flatnonzero(inside.any(axis=0))
+    window = np.zeros(inside.shape)
+    window[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1] = np.outer(
+        np.hanning(rows[-1] - rows[0] + 1), np.hanning(cols[-1] - cols[0] + 1)
+    )
+    return window
 
 
 def _peak_shift(fixed: np.ndarray, moving: np.ndarray) -> tuple[int, int]:
@@ -75,15 +88,22 @@ def _peak_shift(fixed: np.ndarray, moving: np.ndarray) -> tuple[int, int]:
 
 
 def best_shift(
-    fixed: np.ndarray, moving: np.ndarray, background_sigma_px: float = 24.0
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    background_sigma_px: float = 24.0,
+    moving_valid: np.ndarray | None = None,
 ) -> tuple[int, int]:
-    """Whole-pixel (dy, dx) that moves ``moving`` onto ``fixed``, with no size limit.
+    """Whole-pixel (dy, dx) that moves ``moving`` onto ``fixed``, with no size limit, from
+    the pixels of ``moving`` in *moving_valid* (default all).
 
     Positive dy moves down and positive dx moves right.
     """
     if fixed.shape != moving.shape:
         raise ValueError(f"Image shapes differ: {fixed.shape} vs {moving.shape}")
-    return _peak_shift(_prepare(fixed, background_sigma_px), _prepare(moving, background_sigma_px))
+    return _peak_shift(
+        _prepare(fixed, background_sigma_px),
+        _prepare(moving, background_sigma_px, moving_valid),
+    )
 
 
 def check_shift_limit(dy: int, dx: int, max_shift_px: int) -> None:
@@ -127,9 +147,23 @@ def _pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a, b)[0, 1])
 
 
+# A quadrant counts only if the moving image covers at least this fraction of it (a crop
+# that leaves less has too few pixels there to check the shift).
+QUADRANT_MIN_COVERED = 0.25
+
+
 def _structure(detail: np.ndarray) -> float:
-    """Spread of lightly smoothed detail, so pixel noise does not count as structure."""
-    return float(gaussian_filter(detail, 1.5).std())
+    """Spread of lightly smoothed detail, so pixel noise does not count as structure; NaN
+    (outside the image) is left out, and a window less than QUADRANT_MIN_COVERED covered has
+    none."""
+    covered = np.isfinite(detail)
+    if covered.all():
+        return float(gaussian_filter(detail, 1.5).std())
+    if covered.mean() < QUADRANT_MIN_COVERED:
+        return 0.0
+    weight = gaussian_filter(covered.astype(np.float64), 1.5)
+    smoothed = gaussian_filter(np.where(covered, detail, 0.0), 1.5) / np.maximum(weight, 1e-12)
+    return float(smoothed[covered].std())
 
 
 def quadrant_fits(
@@ -139,15 +173,17 @@ def quadrant_fits(
     dx: int,
     tolerance_px: int,
     background_sigma_px: float,
+    moving_valid: np.ndarray | None = None,
 ) -> list[dict | None]:
     """Each structured quadrant's best shift near the overall one, and how well it fits.
 
     Shifts are searched within ``tolerance_px + QUADRANT_SEARCH_EXTRA_PX`` of the
     overall shift and scored by unwindowed Pearson correlation, so a quadrant's shift
     is the one that fits it best. Quadrants without structure in both images are None.
+    Only the pixels of *moving* in *moving_valid* (default all) are scored.
     """
     fixed_detail = _detail(fixed, background_sigma_px)
-    moving_detail = _detail(moving, background_sigma_px)
+    moving_detail = _detail(moving, background_sigma_px, moving_valid)
     windows = _quadrants(fixed.shape)
     fixed_structure = [_structure(fixed_detail[w]) for w in windows]
     moving_structure = [_structure(moving_detail[w]) for w in windows]
@@ -178,20 +214,34 @@ def quadrant_fits(
     return fits
 
 
-def _detail(image: np.ndarray, background_sigma_px: float) -> np.ndarray:
+def _detail(
+    image: np.ndarray, background_sigma_px: float, valid: np.ndarray | None = None
+) -> np.ndarray:
+    """The image minus its slow background. With *valid*, the background is averaged over
+    the valid pixels only (so the edge of a crop gets no halo) and the rest is NaN."""
     image = np.asarray(image, np.float64)
-    return image - gaussian_filter(image, background_sigma_px)
+    if valid is None:
+        return image - gaussian_filter(image, background_sigma_px)
+    weight = gaussian_filter(valid.astype(np.float64), background_sigma_px)
+    background = gaussian_filter(np.where(valid, image, 0.0), background_sigma_px)
+    return np.where(valid, image - background / np.maximum(weight, 1e-12), np.nan)
 
 
 def rank_correlation(
-    fixed: np.ndarray, moving: np.ndarray, dy: int, dx: int, background_sigma_px: float
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    dy: int,
+    dx: int,
+    background_sigma_px: float,
+    moving_valid: np.ndarray | None = None,
 ) -> float:
-    """Spearman correlation of background-subtracted images after the shift.
+    """Spearman correlation of background-subtracted images after the shift, over the
+    pixels of *moving* in *moving_valid* (default all).
 
     Ranks make it insensitive to contrast and gamma; removing the background stops
     shared vignetting from making unrelated images look alike.
     """
-    moved = shift_image(_detail(moving, background_sigma_px), dy, dx, np.nan)
+    moved = shift_image(_detail(moving, background_sigma_px, moving_valid), dy, dx, np.nan)
     valid = np.isfinite(moved)
     return float(spearmanr(_detail(fixed, background_sigma_px)[valid], moved[valid]).statistic)
 
@@ -216,8 +266,13 @@ def align_labels(
     min_correlation: float,
     min_retained_fraction: float,
     background_sigma_px: float = 24.0,
+    mask_valid: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Shift masks drawn on ``mask_image`` onto ``plane_image``, or refuse with a reason.
+
+    *mask_valid* marks the pixels ``mask_image`` really covers (e.g. a crop put back in the
+    full frame); the match is scored on those alone, so a border with no image does not
+    count against it.
 
     Refuses when the images do not match after the shift (wrong or blank image),
     when fewer than two quadrants have structure to check, or when a structured
@@ -230,11 +285,14 @@ def align_labels(
     """
     if labels.shape != mask_image.shape:
         raise ValueError(f"Mask shape {labels.shape} differs from its image {mask_image.shape}")
+    if mask_valid is not None and mask_valid.shape != mask_image.shape:
+        raise ValueError(f"mask_valid {mask_valid.shape} differs from the image {mask_image.shape}")
     plane_image = np.asarray(plane_image, np.float64)
     mask_image = np.asarray(mask_image, np.float64)
-    dy, dx = best_shift(plane_image, mask_image, background_sigma_px)
-    after = rank_correlation(plane_image, mask_image, dy, dx, background_sigma_px)
-    fits = quadrant_fits(plane_image, mask_image, dy, dx, tolerance_px, background_sigma_px)
+    dy, dx = best_shift(plane_image, mask_image, background_sigma_px, mask_valid)
+    after = rank_correlation(plane_image, mask_image, dy, dx, background_sigma_px, mask_valid)
+    fits = quadrant_fits(plane_image, mask_image, dy, dx, tolerance_px, background_sigma_px,
+                         mask_valid)  # fmt: skip
     structured = [f for f in fits if f is not None]
     if len(structured) < MIN_STRUCTURED_QUADRANTS:
         raise ValueError(
@@ -276,7 +334,7 @@ def align_labels(
         "quadrant_fits_at_overall_shift": [f["fit_at_overall"] if f else None for f in fits],
         "quadrants_used": len(structured),
         "rank_correlation_before": rank_correlation(
-            plane_image, mask_image, 0, 0, background_sigma_px
+            plane_image, mask_image, 0, 0, background_sigma_px, mask_valid
         ),
         "rank_correlation_after": after,
         "retained_fraction": {str(k): float(v) for k, v in retained.items()},

@@ -149,9 +149,18 @@ qc_frame_order = false        # also the frame-order check (reads every stage's 
 # Register again, replacing them, the runs that finished before this time; keep the
 # same time when relaunching after a failure. Needs overwrite = true.
 # rerun_completed_before = 2026-10-21T09:00:00+01:00
-# Cellpose masks for each run-XX and the image they were drawn on, relative to run-XX/
-cellpose_seg = "suite2p/plane0/meanImg_green_functional_contrast_seg.npy"
-cellpose_image = "suite2p/plane0/meanImg_green_functional_contrast.png"
+# Cellpose masks for each run-XX and the image they were drawn on, relative to run-XX/:
+# alternatives paired by position, each run using the one it has (a run with more than one
+# fails). The default: masks drawn on the whole mean image, or on its crop (put back in the
+# full frame with the crop record beside the cropped image). One path each also works.
+cellpose_seg = [
+    "suite2p/plane0/meanImg_green_functional_contrast_seg.npy",
+    "suite2p/plane0/meanImg_cropped_green_functional_contrast_seg.npy",
+]
+cellpose_image = [
+    "suite2p/plane0/meanImg_green_functional_contrast.png",
+    "suite2p/plane0/meanImg_cropped_green_functional_contrast.png",
+]
 
 [exports]
 subject_dir = "/path/to/derivatives/cohort-01/sub-03_id-MY_71_R"

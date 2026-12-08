@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import suite2p
 import torch
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from scipy.stats import skew
 from suite2p.detection import roi_stats
 from suite2p.extraction import oasis
@@ -29,6 +30,7 @@ from suite2p.extraction.masks import create_masks
 from .alignment import align_labels, load_reference_image
 from .config import FluorescenceSettings, PipelineSettings
 from .fluorescence import baseline, neuropil_correct
+from .mean_image_names import crop_record_path
 from .registration import resolve_registered_binary
 from .rois import masks_to_stat
 
@@ -242,6 +244,7 @@ def write_extraction(
         "seg_sha256": file_sha256(seg_file),
         "mask_image": str(Path(mask_image).resolve()) if mask_image else None,
         "mask_image_sha256": file_sha256(mask_image) if mask_image else None,
+        **(crop_record_key(mask_image) if mask_image else {}),
         "mask_alignment": alignment,
         "n_rois": int(len(result.stat)),
         "channels": 2 if two_channel else 1,
@@ -253,14 +256,115 @@ def write_extraction(
     _replace_files(plane_dir, arrays, record, remove=() if two_channel else RED_TRACE_FILES)
 
 
+class CropRecord(BaseModel):
+    """Where a cropped mean image was cut from its full frame (Python slices, end excluded),
+    as the exports and the QC notebook record it."""
+
+    model_config = ConfigDict(extra="ignore")
+    rows: tuple[int, int]
+    columns: tuple[int, int]
+    full_shape: tuple[int, int]
+
+    @model_validator(mode="after")
+    def _inside_the_frame(self) -> CropRecord:
+        bounds = ((self.rows, self.full_shape[0], "rows"),
+                  (self.columns, self.full_shape[1], "columns"))  # fmt: skip
+        for (start, stop), size, name in bounds:
+            if not 0 <= start < stop <= size:
+                raise ValueError(f"crop {name} {start}-{stop} do not lie in a frame of {size}")
+        return self
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.rows[1] - self.rows[0], self.columns[1] - self.columns[0])
+
+
+def load_crop_record(mask_image: Path) -> CropRecord | None:
+    """The crop of a cropped mean image, or None for an image that is not one of them
+    (``mean_image_names.CROP_RECORD_OF``).
+
+    Raises:
+        FileNotFoundError: If it is a cropped image but its crop record is missing.
+        ValueError: If the record does not describe a crop of its frame.
+    """
+    path = crop_record_path(mask_image)
+    if path is None:
+        return None
+    if not path.is_file():
+        raise FileNotFoundError(f"{Path(mask_image).name} is a cropped mean image, but its crop "
+                                f"record {path} is missing")  # fmt: skip
+    try:
+        return CropRecord.model_validate_json(path.read_text())
+    except ValidationError as error:
+        raise ValueError(f"{path} is not a crop record: {error}") from error
+
+
+def crop_record_key(mask_image: Path) -> dict:
+    """For masks drawn on a cropped mean image, the hash of its crop record (an extraction
+    from them depends on it), else nothing."""
+    record = crop_record_path(mask_image)
+    if record is None or not record.is_file():
+        return {}
+    return {"crop_record_sha256": file_sha256(record)}
+
+
+@dataclass(frozen=True)
+class MasksInFrame:
+    """Masks and the image they were drawn on, in the full frame; ``covered`` marks the
+    image's own pixels (None: all), ``crop`` where a cropped image was put back."""
+
+    labels: np.ndarray
+    image: np.ndarray
+    covered: np.ndarray | None = None
+    crop: CropRecord | None = None
+
+
+def uncrop(labels: np.ndarray, image: np.ndarray, crop: CropRecord) -> MasksInFrame:
+    """Masks drawn on a cropped image, and the image, put back in the full frame the crop
+    was taken from. Outside the crop the image is filled with its median (only to find the
+    shift; the match is scored on the crop alone, ``covered``).
+
+    Raises:
+        ValueError: If the masks or the image are not the size of the crop.
+    """
+    for name, array in (("masks", labels), ("image", image)):
+        if array.shape != crop.shape:
+            raise ValueError(
+                f"The {name} ({array.shape}) are not the size of their crop {crop.shape}, "
+                f"rows {crop.rows} and columns {crop.columns}"
+            )
+    region = (slice(*crop.rows), slice(*crop.columns))
+    full_labels = np.zeros(crop.full_shape, labels.dtype)
+    full_labels[region] = labels
+    full_image = np.full(crop.full_shape, np.median(image), np.float32)
+    full_image[region] = image
+    covered = np.zeros(crop.full_shape, bool)
+    covered[region] = True
+    return MasksInFrame(full_labels, full_image, covered, crop)
+
+
+def masks_in_full_frame(labels: np.ndarray, mask_image: Path) -> MasksInFrame:
+    """The masks and the image they were drawn on (whole, or a cropped mean image put back
+    in the full frame, :func:`uncrop`)."""
+    image = load_reference_image(mask_image)
+    crop = load_crop_record(mask_image)
+    return MasksInFrame(labels, image) if crop is None else uncrop(labels, image, crop)
+
+
 def align_to_plane(
     labels: np.ndarray, mask_image: Path, ops: dict, settings: PipelineSettings
 ) -> tuple[np.ndarray, dict]:
-    """Shift masks drawn on ``mask_image`` onto this plane's own mean image."""
-    return align_masks(
-        labels, load_reference_image(mask_image), ops, settings.fluorescence,
-        settings.registration.diameter_px,
+    """Shift masks drawn on ``mask_image`` (whole or a cropped mean image) onto this
+    plane's own mean image."""
+    masks = masks_in_full_frame(labels, mask_image)
+    aligned, report = align_masks(
+        masks.labels, masks.image, ops, settings.fluorescence,
+        settings.registration.diameter_px, masks.covered,
     )  # fmt: skip
+    if masks.crop is not None:
+        report["drawn_on_crop"] = {"rows": list(masks.crop.rows),
+                                   "columns": list(masks.crop.columns)}  # fmt: skip
+    return aligned, report
 
 
 def align_masks(
@@ -269,9 +373,11 @@ def align_masks(
     ops: dict,
     fl: FluorescenceSettings,
     diameter_px: int,
+    mask_covered: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Shift masks drawn on *mask_image* onto the plane's own mean image (``ops['meanImg']``)
-    with the ``[fluorescence]`` mask limits, logging the shift and any masks dropped.
+    with the ``[fluorescence]`` mask limits, logging the shift and any masks dropped;
+    *mask_covered* marks the pixels *mask_image* really covers (default all).
 
     Raises:
         KeyError: If ops has no mean image.
@@ -288,6 +394,7 @@ def align_masks(
         min_correlation=fl.mask_min_correlation,
         min_retained_fraction=fl.mask_min_retained_fraction,
         background_sigma_px=2.0 * diameter_px,
+        mask_valid=mask_covered,
     )
     log.info(
         "Masks shifted by dy=%d, dx=%d px (rank correlation %.3f -> %.3f)",
