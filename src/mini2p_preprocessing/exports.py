@@ -84,7 +84,16 @@ class ExportSettings(BaseModel):
 
 def load_export_settings(path: Path) -> ExportSettings:
     with Path(path).open("rb") as handle:
-        return ExportSettings.model_validate(tomllib.load(handle)["exports"])
+        return export_settings_from_toml(tomllib.load(handle))
+
+
+def export_settings_from_toml(document: dict) -> ExportSettings:
+    """The ``[exports]`` table of a parsed config.
+
+    Raises:
+        KeyError: If the config has no ``[exports]`` table.
+    """
+    return ExportSettings.model_validate(document["exports"])
 
 
 @dataclass(frozen=True)

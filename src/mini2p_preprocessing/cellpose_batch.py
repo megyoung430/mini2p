@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import logging
+import tomllib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,10 +19,24 @@ import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
 from .alignment import load_reference_image
-from .batch import read_existing_run
-from .config import VARIANTS, MotionSource, PipelineSettings, run_dir_of, variant_dir_of
+from .batch import BatchSettings, batch_settings_from_toml, read_existing_run
+from .config import (
+    VARIANTS,
+    MotionSource,
+    PipelineSettings,
+    run_dir_of,
+    settings_from_toml,
+    variant_dir_of,
+)
 from .contrast import scale_contrast
-from .exports import Contrast, find_run_planes, require_run_count
+from .exports import (
+    Contrast,
+    ExportSettings,
+    RunPlane,
+    export_settings_from_toml,
+    find_run_planes,
+    require_run_count,
+)
 from .extraction import (
     EXTRACTION_RECORD,
     ExtractionRefused,
@@ -44,6 +60,9 @@ ALIGNMENT_FIELDS = (
 )
 # Statuses that need a look: no traces were written from these masks.
 ATTENTION = ("failed", "no masks", "incomplete run", "other extraction")
+# Of those, the ones a batch command fails on: masks were there but gave no traces.
+# "no masks" is not one: segmenting is done by hand and some runs may not be done yet.
+NOT_EXTRACTED = ("failed", "incomplete run", "other extraction")
 
 
 # ---- analysis: decisions on one run (pure) ---------------------------------------
@@ -100,6 +119,16 @@ def source_mismatch(plane_source: Path | None, mask_source: Path | None) -> str 
 # ---- I/O: one run, all runs --------------------------------------------------------
 
 
+def unfinished_batch_status(variant_dir: Path) -> str | None:
+    """The batch status of a variant whose manifest says it is not complete (e.g.
+    ``running``, ``interrupted``), else None."""
+    plane_run = read_existing_run(variant_dir)
+    if plane_run is None or plane_run.evidence != "manifest":
+        return None
+    status = plane_run.metadata.get("status")
+    return None if status in (None, "complete") else status
+
+
 def _read_record(plane_dir: Path) -> dict | None:
     path = Path(plane_dir) / EXTRACTION_RECORD
     return json.loads(path.read_text()) if path.is_file() else None
@@ -118,10 +147,9 @@ def extract_run(
     else (a bug, out of memory) is raised."""
     row = {**row, "seg_file": str(seg_file), "mask_image": str(mask_image)}
     plane_run = read_existing_run(variant_dir_of(plane_dir))
-    if plane_run is not None and plane_run.evidence == "manifest":
-        status = plane_run.metadata.get("status")
-        if status not in (None, "complete"):
-            return {**row, "status": "incomplete run", "error": f"batch status {status}"}
+    unfinished = unfinished_batch_status(variant_dir_of(plane_dir))
+    if unfinished is not None:
+        return {**row, "status": "incomplete run", "error": f"batch status {unfinished}"}
     if not seg_file.is_file():
         return {**row, "status": "no masks"}
     if not mask_image.is_file():
@@ -172,32 +200,45 @@ def fluorescence_qc_status(plane_dir: Path, settings: PipelineSettings, contrast
     return status
 
 
-def extract_all(
+def variant_runs(
     subject_dir: Path,
     first_session: int,
     last_session: int,
     variant: str,
-    seg_relative: str,
-    image_relative: str,
-    settings: PipelineSettings,
     expected_runs: int,
-    overwrite: bool = False,
     alignment: MotionSource = "auto",
-    qc_contrast: Contrast | None = None,
-) -> list[dict]:
-    """Extract every registered ``run-XX/<variant>`` plane (of *alignment*, see
-    ``find_registered_plane``) from ``run-XX/<seg_relative>``.
+) -> list[RunPlane]:
+    """Every registered ``run-XX/<variant>`` plane (of *alignment*, see
+    ``find_registered_plane``) in the session range, in session and run order.
 
-    With *qc_contrast*, each newly extracted plane also gets the QC notebook's fluorescence
-    plots in its ``quality_control/fluorescence/`` (mean image at that contrast); the row's
-    ``fluorescence_qc`` says whether they were saved."""
+    Raises:
+        ValueError: If *variant* is not a variant.
+        RuntimeError: If there are not *expected_runs* runs.
+    """
     if variant not in VARIANTS:
         raise ValueError(f"variant must be one of {VARIANTS}, not {variant!r}")
     runs = find_run_planes(subject_dir, first_session, last_session, variant, alignment)
     require_run_count(runs, expected_runs)
+    return sorted(runs, key=lambda r: (r.session, r.run))
+
+
+def extract_runs(
+    runs: list[RunPlane],
+    variant: str,
+    seg_relative: str,
+    image_relative: str,
+    settings: PipelineSettings,
+    overwrite: bool = False,
+    qc_contrast: Contrast | None = None,
+) -> list[dict]:
+    """Extract each of *runs* (``run-XX/<variant>`` planes) from ``run-XX/<seg_relative>``.
+
+    With *qc_contrast*, each newly extracted plane also gets the QC notebook's fluorescence
+    plots in its ``quality_control/fluorescence/`` (mean image at that contrast); the row's
+    ``fluorescence_qc`` says whether they were saved."""
     rows = []
     progress = ProgressLog(f"Cellpose extraction ({variant})", len(runs), log.info)
-    for run in sorted(runs, key=lambda r: (r.session, r.run)):
+    for run in runs:
         run_dir = run_dir_of(variant_dir_of(run.plane_dir))
         row = summary_row(run.session, run.run_name, variant, run.plane_dir)
         rows.append(
@@ -218,6 +259,161 @@ def extract_all(
         log.info("ses-%d %s %s: %s", run.session, run.run_name, variant, rows[-1]["status"])
         progress.step_done()
     return rows
+
+
+def extract_all(
+    subject_dir: Path,
+    first_session: int,
+    last_session: int,
+    variant: str,
+    seg_relative: str,
+    image_relative: str,
+    settings: PipelineSettings,
+    expected_runs: int,
+    overwrite: bool = False,
+    alignment: MotionSource = "auto",
+    qc_contrast: Contrast | None = None,
+) -> list[dict]:
+    """:func:`extract_runs` for every :func:`variant_runs` plane."""
+    runs = variant_runs(subject_dir, first_session, last_session, variant, expected_runs,
+                        alignment)  # fmt: skip
+    return extract_runs(runs, variant, seg_relative, image_relative, settings, overwrite,
+                        qc_contrast)  # fmt: skip
+
+
+# ---- a mouse's batch from its pipeline config ----------------------------------------
+
+
+@dataclass(frozen=True)
+class ConfigRequest:
+    """A pipeline config's batch extraction, checked: its settings and the runs it covers
+    (``[exports] run_subdir`` in the session range), before anything is extracted."""
+
+    exports: ExportSettings
+    batch: BatchSettings
+    settings: PipelineSettings
+    runs: list[RunPlane]
+
+    @property
+    def qc_contrast(self) -> Contrast | None:
+        return self.exports.contrast if self.batch.save_qc else None
+
+
+def load_request(config: Path) -> ConfigRequest:
+    """Read and check everything a batch extraction needs from *config*.
+
+    Raises:
+        FileNotFoundError: If *config* does not exist.
+        ValueError: If it lacks ``[exports]`` or ``[batch]``, any setting is invalid, or the
+            run count is not ``[exports] expected_runs``.
+    """
+    with Path(config).open("rb") as handle:
+        document = tomllib.load(handle)
+    if "exports" not in document:
+        raise ValueError(f"{config} has no [exports] table")
+    exports = export_settings_from_toml(document)
+    batch = batch_settings_from_toml(document, config)
+    settings = settings_from_toml(document)
+    try:
+        runs = variant_runs(
+            exports.subject_dir, exports.session_first, exports.session_last,
+            exports.run_subdir, exports.expected_runs, exports.alignment,
+        )  # fmt: skip
+    except RuntimeError as error:  # a wrong run count is the config's to fix, not a bug
+        raise ValueError(str(error)) from error
+    return ConfigRequest(exports, batch, settings, runs)
+
+
+@dataclass(frozen=True)
+class MaskCheck:
+    """Which of its Cellpose files one run has, looked up once."""
+
+    session: int
+    run: str
+    seg_file: Path
+    mask_image: Path
+    seg_found: bool
+    image_found: bool
+    unfinished: str | None  # the batch status of a run not yet complete
+
+    @property
+    def state(self) -> str:
+        found = "masks" if self.seg_found else "no masks"
+        if self.unfinished is not None:
+            return f"{found}, but batch run {self.unfinished} (skipped)"
+        if self.seg_found and not self.image_found:
+            return "masks, but no mask image (will fail)"
+        return found
+
+
+def check_masks(request: ConfigRequest) -> list[MaskCheck]:
+    """Whether each run of *request* has ``run-XX/<cellpose_seg>``, the image they were drawn
+    on (``run-XX/<cellpose_image>``) and a finished batch run. Extraction checks more (masks
+    from another TIFF, an earlier extraction from other masks)."""
+    checks = []
+    for run in request.runs:
+        variant_dir = variant_dir_of(run.plane_dir)
+        run_dir = run_dir_of(variant_dir)
+        seg, image = run_dir / request.batch.cellpose_seg, run_dir / request.batch.cellpose_image
+        checks.append(MaskCheck(run.session, run.run_name, seg, image, seg.is_file(),
+                                image.is_file(), unfinished_batch_status(variant_dir)))  # fmt: skip
+    return checks
+
+
+def runs_not_extracted(rows: list[dict], checks: list[MaskCheck]) -> list[dict]:
+    """The rows of runs that had masks (as *checks* found them) but got no traces."""
+    with_masks = {(c.session, c.run) for c in checks if c.seg_found}
+    return [r for r in rows
+            if r["status"] in NOT_EXTRACTED and (r["session"], r["run"]) in with_masks]  # fmt: skip
+
+
+def extract_request(request: ConfigRequest, overwrite: bool = False) -> list[dict]:
+    """:func:`extract_runs` for the runs and masks of *request*, with the fluorescence QC
+    plots if ``[batch] save_qc``."""
+    return extract_runs(request.runs, request.exports.run_subdir, request.batch.cellpose_seg,
+                        request.batch.cellpose_image, request.settings, overwrite,
+                        request.qc_contrast)  # fmt: skip
+
+
+def write_request_summary(rows: list[dict], request: ConfigRequest) -> Path:
+    """``cellpose_extraction_summary_<label>.json`` in the subject folder."""
+    exports = request.exports
+    return write_extraction_summary(
+        rows, exports.subject_dir / f"cellpose_extraction_summary_{exports.session_label}.json"
+    )
+
+
+def write_request_review_pdf(rows: list[dict], request: ConfigRequest) -> Path:
+    """``mask_alignment_<label>.pdf`` in the subject folder, rebuilt from the records (so
+    replaced)."""
+    exports, label = request.exports, request.exports.session_label
+    return write_mask_alignment_pdf(
+        rows, exports.subject_dir / f"mask_alignment_{label}.pdf", exports.contrast,
+        f"Cellpose masks on registered mean images, {label}", overwrite=True,
+    )  # fmt: skip
+
+
+def format_report(rows: list[dict]) -> str:
+    """The summary table, then the runs that need a look: fluorescence QC not saved, no
+    traces written from their masks, masks not checked against the run's TIFF."""
+    lines = [format_summary(rows)]
+    for r in rows:
+        if r.get("fluorescence_qc", "saved") != "saved":  # traces written; QC plots missing
+            lines.append(f"Fluorescence QC for {_name(r)}: {r['fluorescence_qc']}")
+    attention = [r for r in rows if r["status"] in ATTENTION]
+    if attention:
+        lines.append(
+            f"\n{len(attention)} run(s) NEED ATTENTION (no traces written from these masks):"
+        )
+        lines += [f"  {_name(r)}: {r['status']}" for r in attention]
+    unverified = [_name(r) for r in rows if r["source_check"] == "unverified"]
+    if unverified:  # run-XX/ has no record of its TIFF, so a run-number mix-up would not show
+        lines.append("Masks not checked against the run's TIFF: " + ", ".join(unverified))
+    return "\n".join(lines)
+
+
+def _name(row: dict) -> str:
+    return f"ses-{row['session']} {row['run']}"
 
 
 def write_extraction_summary(rows: list[dict], path: Path) -> Path:

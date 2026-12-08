@@ -53,7 +53,7 @@ text = """
 <li><b>Run</b> (<code>batch.run_batch</code>): each pending TIFF goes through <code>mini2p-preprocess</code> in a fresh Python process; the launch's config is frozen as <code>batch_config_&lt;time&gt;.toml</code>.</li>
 <li><b>Export and review</b> (<code>exports</code>): fixed-contrast mean images of every run, and review PDFs to check them by eye.</li>
 <li><b>Segment</b> each run's mean image in Cellpose, by hand.</li>
-<li><b>Extract</b> (<code>cellpose_batch</code>): the masks into every run, with a summary table and a PDF of each run's mask alignment.</li>
+<li><b>Extract</b> (<code>cellpose_batch</code>): the masks into every run, with a summary table and a PDF of each run's mask alignment; on the cluster, <code>mini2p-extract-batch</code> (<code>scripts/slurm/extract_cellpose.sh</code>) does the same from a config.</li>
 </ol>
 <p><code>batch_and_exports.ipynb</code> drives all of it; <code>post_batch_sessions.ipynb</code> does steps 3 and 5 for the runs a live batch has already finished.</p>
 """

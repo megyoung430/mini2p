@@ -2,7 +2,9 @@
 
 ``mini2p-preprocess --config ... --input ... --output-dir ...`` runs phase correction,
 distortion correction and registration; ``mini2p-extract --config ... --plane-dir ...
---seg ...`` extracts fluorescence from Cellpose masks into a Suite2p plane folder;
+--seg ...`` extracts fluorescence from Cellpose masks into a Suite2p plane folder, and
+``mini2p-extract-batch --config ...`` does so for every run of the config's batch that has
+its masks;
 ``mini2p-movie --config ...`` writes the movies of a run's preprocessing stages set in the
 config's ``[movies]`` section (any setting can be overridden, e.g. ``--session 224``);
 ``mini2p-natex --config ... --plane-dir ...`` runs NATEX's calcium processing on a plane;
@@ -464,6 +466,62 @@ def export_means_main(argv: list[str] | None = None) -> None:
         print("Saved:", write_high_resolution_pdf(
             runs, high_res, exports.contrast, f"Mini2P high-resolution mean images, {label}",
             dpi=exports.high_resolution_dpi, overwrite=exports.pdf_overwrite))  # fmt: skip
+
+
+def extract_batch_main(argv: list[str] | None = None) -> None:
+    """Extract every run of [exports] run_subdir from its [batch] cellpose_seg masks."""
+    from .cellpose_batch import (
+        check_masks,
+        extract_request,
+        format_report,
+        load_request,
+        runs_not_extracted,
+        write_request_review_pdf,
+        write_request_summary,
+    )
+
+    parser = argparse.ArgumentParser(
+        description="For every registered run of [exports] run_subdir in the session range "
+        "that has its Cellpose masks (run-XX/<[batch] cellpose_seg>, drawn on "
+        "<cellpose_image>): align the masks onto the run's mean image and extract stat, F, "
+        "Fneu, iscell, spks and the red traces into its suite2p/plane0 (as the batch "
+        "notebook's extraction cell); then a summary and a mask-alignment PDF in the subject "
+        "folder. Runs extracted before from the same masks and settings are kept. Exits with "
+        "an error if no run has masks (before writing anything), or if any run with masks "
+        "got no traces (failed, unfinished batch run, or kept extraction from other masks)."
+    )
+    parser.add_argument("--config", type=Path, required=True,
+                        help="pipeline TOML with [exports] and [batch]")  # fmt: skip
+    parser.add_argument("--dry-run", action="store_true",
+                        help="check the config and list which runs have masks; extract "
+                        "nothing")  # fmt: skip
+    parser.add_argument("--overwrite", action="store_true",
+                        help="replace earlier extractions too, including ones from other "
+                        "masks (default: keep them)")  # fmt: skip
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    try:  # the config, its settings and the run count are checked before anything else
+        request = load_request(args.config)
+    except (ValueError, FileNotFoundError) as error:
+        parser.error(str(error))
+    checks = check_masks(request)
+    with_masks = [c for c in checks if c.seg_found]
+    print(f"{len(with_masks)} of {len(checks)} runs have masks")
+    if args.dry_run:
+        for c in checks:
+            print(f"  ses-{c.session} {c.run}: {c.state} {c.seg_file}")
+        return
+    if not with_masks:
+        parser.error(f"no run has masks at run-XX/{request.batch.cellpose_seg} in "
+                     f"{request.exports.run_subdir}; check [batch] cellpose_seg")  # fmt: skip
+    rows = extract_request(request, args.overwrite)
+    print(format_report(rows))
+    summary = write_request_summary(rows, request)
+    print("Saved:", summary)
+    print("Saved:", write_request_review_pdf(rows, request))
+    not_extracted = runs_not_extracted(rows, checks)
+    if not_extracted:
+        raise SystemExit(f"{len(not_extracted)} run(s) with masks got no traces; see {summary}")
 
 
 if __name__ == "__main__":
