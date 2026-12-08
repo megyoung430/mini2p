@@ -478,3 +478,67 @@ def test_a_wide_crop_border_does_not_lower_the_alignment_scores(rng):
     assert min(cropped["quadrant_fits"]) > min(whole["quadrant_fits"]) - 0.05
     _, flat_border = align_labels(masks.labels, masks.image, plane, **limits)  # scored everywhere
     assert flat_border["rank_correlation_after"] < cropped["rank_correlation_after"] - 0.1
+
+
+def cell_scene(seed, size=256, margin=40):
+    """Gaussian blobs on smooth background, larger than the view so it can be moved."""
+    from scipy.ndimage import gaussian_filter
+
+    r = np.random.default_rng(seed)
+    side = size + 2 * margin
+    yy, xx = np.mgrid[:side, :side]
+    image = np.zeros((side, side))
+    for _ in range(250):
+        cy, cx = r.uniform(5, side - 5, 2)
+        image += r.uniform(0.5, 2) * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 18)
+    return image + 0.5 * gaussian_filter(r.normal(0, 1, image.shape), 8)
+
+
+def test_a_small_crop_s_edge_does_not_pull_the_shift():
+    """The shift is found from the covered pixels alone, tapered at the crop's own edges:
+    with the crop's edge in the search, or tapered at the frame's edges, these crops came out
+    a pixel off and were accepted."""
+    from mini2p_preprocessing.alignment import best_shift
+    from mini2p_preprocessing.extraction import CropRecord, uncrop
+
+    rng = np.random.default_rng(0)
+    scene, size, m = cell_scene(0), 256, 40
+    yy, xx = np.mgrid[:size, :size]
+    vignette = np.exp(-(((yy - size / 2) / size) ** 2 + ((xx - size / 2) / size) ** 2) * 3)
+
+    def view(oy, ox):
+        return scene[m + oy : m + oy + size, m + ox : m + ox + size] * vignette + rng.normal(
+            0, 0.04, (size, size)
+        )
+
+    plane = view(0, 0)
+    crop = CropRecord(rows=(150, 251), columns=(5, 251), full_shape=(size, size))
+    region = (slice(*crop.rows), slice(*crop.columns))
+    for shift in ((-3, 2), (3, -2), (2, 5)):
+        drawn_on = view(*shift)[region]
+        lo, hi = np.percentile(drawn_on, [1, 99.5])
+        shown = np.clip((drawn_on - lo) / (hi - lo), 0, 1)  # as the contrast PNG holds it
+        masks = uncrop(np.zeros(crop.shape, np.int32), shown, crop)
+        assert best_shift(plane, masks.image, 24.0, masks.covered) == shift
+
+
+def test_a_quadrant_mostly_outside_the_crop_has_no_structure():
+    from mini2p_preprocessing.alignment import QUADRANT_MIN_COVERED, _structure
+
+    detail = np.random.default_rng(0).normal(size=(40, 40))
+    assert _structure(detail) > 0
+    mostly_outside = detail.copy()
+    mostly_outside[: int(40 * (1 - QUADRANT_MIN_COVERED / 2))] = np.nan
+    assert _structure(mostly_outside) == 0.0
+    half = detail.copy()
+    half[:20] = np.nan
+    assert _structure(half) > 0
+
+
+def test_the_raw_crop_tiffs_count_as_cropped_images():
+    from mini2p_preprocessing.mean_image_names import CROP_RECORD_OF
+
+    assert CROP_RECORD_OF["meanImg_cropped_green_functional_raw.tif"] == (
+        "meanImg_cropped_fixed_contrast_settings.json"
+    )
+    assert CROP_RECORD_OF["meanImg_cropped_green_raw.tif"] == "meanImg_cropped.json"

@@ -29,8 +29,8 @@ from suite2p.extraction.masks import create_masks
 
 from .alignment import align_labels, load_reference_image
 from .config import FluorescenceSettings, PipelineSettings
-from .exports import CROP_RECORD_OF
 from .fluorescence import baseline, neuropil_correct
+from .mean_image_names import crop_record_path
 from .registration import resolve_registered_binary
 from .rois import masks_to_stat
 
@@ -281,16 +281,15 @@ class CropRecord(BaseModel):
 
 def load_crop_record(mask_image: Path) -> CropRecord | None:
     """The crop of a cropped mean image, or None for an image that is not one of them
-    (``exports.CROP_RECORD_OF``).
+    (``mean_image_names.CROP_RECORD_OF``).
 
     Raises:
         FileNotFoundError: If it is a cropped image but its crop record is missing.
         ValueError: If the record does not describe a crop of its frame.
     """
-    record_name = CROP_RECORD_OF.get(Path(mask_image).name)
-    if record_name is None:
+    path = crop_record_path(mask_image)
+    if path is None:
         return None
-    path = Path(mask_image).with_name(record_name)
     if not path.is_file():
         raise FileNotFoundError(f"{Path(mask_image).name} is a cropped mean image, but its crop "
                                 f"record {path} is missing")  # fmt: skip
@@ -303,8 +302,7 @@ def load_crop_record(mask_image: Path) -> CropRecord | None:
 def crop_record_key(mask_image: Path) -> dict:
     """For masks drawn on a cropped mean image, the hash of its crop record (an extraction
     from them depends on it), else nothing."""
-    record_name = CROP_RECORD_OF.get(Path(mask_image).name)
-    record = Path(mask_image).with_name(record_name) if record_name else None
+    record = crop_record_path(mask_image)
     if record is None or not record.is_file():
         return {}
     return {"crop_record_sha256": file_sha256(record)}

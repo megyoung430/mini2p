@@ -238,25 +238,41 @@ def choose_masks(
     still fine when its batch run is unfinished (it is skipped for that), or when the plane
     was already extracted from one of them with the current files and settings (it is kept,
     unless *overwrite*)."""
-    if isinstance(masks, str) or any(len(pair) != 2 for pair in masks):
-        raise TypeError(f"masks must be (seg file, image) pairs, not {masks!r}")
-    candidates = [(run_dir / seg, run_dir / image) for seg, image in masks]
+    candidates = mask_candidates(run_dir, masks)
     found = [pair for pair in candidates if pair[0].is_file()]
     if len(found) <= 1:
         return *(found or candidates)[0], None
     if unfinished_batch_status(variant_dir_of(plane_dir)) is not None:
         return *found[0], None
-    record = _read_record(plane_dir)
-    for seg, image in found:
-        if (
-            not overwrite
-            and image.is_file()
-            and compare_record(record, extraction_key(seg, image, settings)) == "current"
-        ):
-            return seg, image, None
+    kept = None if overwrite else _current_extraction(plane_dir, found, settings)
+    if kept is not None:
+        return *kept, None
     names = ", ".join(str(seg.relative_to(run_dir) if seg.is_relative_to(run_dir) else seg)
                       for seg, _ in found)  # fmt: skip
     return *found[0], f"masks in more than one of {names}; keep one set"
+
+
+def mask_candidates(run_dir: Path, masks: MaskFiles) -> list[tuple[Path, Path]]:
+    """The (seg file, image) alternatives of *masks* in *run_dir*.
+
+    Raises:
+        TypeError: If *masks* is not a sequence of pairs.
+    """
+    if isinstance(masks, str) or any(len(pair) != 2 for pair in masks):
+        raise TypeError(f"masks must be (seg file, image) pairs, not {masks!r}")
+    return [(run_dir / seg, run_dir / image) for seg, image in masks]
+
+
+def _current_extraction(
+    plane_dir: Path, found: list[tuple[Path, Path]], settings: PipelineSettings
+) -> tuple[Path, Path] | None:
+    """The one of *found* the plane was extracted from with its current files and settings."""
+    record = _read_record(plane_dir)
+    for seg, image in found:
+        key = extraction_key(seg, image, settings) if image.is_file() else None
+        if key is not None and compare_record(record, key) == "current":
+            return seg, image
+    return None
 
 
 def extract_run_from(
