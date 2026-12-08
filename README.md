@@ -330,7 +330,8 @@ Steps 1 and 2 also run without the notebook, e.g. on the cluster after an array 
    is aligned onto the variant's mean image (each may list alternatives paired by position,
    and each run uses the one it has; by default masks drawn on the whole mean image or on
    its crop, `meanImg_cropped_green_functional_contrast*`, which are put back in the full
-   frame from the crop record beside the image; a run with both fails) and extracted into its `suite2p/plane0`
+   frame from the crop record beside the image and matched on the crop alone; a run with
+   both fails unless already extracted from one of them) and extracted into its `suite2p/plane0`
    (`stat`, `F`, `Fneu`, `iscell`, `spks`, red traces, `cellpose_extraction.json`).
    Nothing is written for a run whose alignment is refused or whose masks' registration
    is of a different TIFF (`failed`). An extraction from the same masks and settings is

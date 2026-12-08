@@ -300,7 +300,7 @@ def test_no_run_with_masks_is_refused_before_writing_anything(derivatives, tmp_p
     config.write_text(config.read_text().replace(SEG, "suite2p/plane0/typo_seg.npy"))
     with pytest.raises(SystemExit) as stop:
         run_command("--config", config)
-    assert stop.value.code == 2 and "no run has masks" in capsys.readouterr().err
+    assert stop.value.code == 2 and "has masks at run-XX/suite2p" in capsys.readouterr().err
     assert nothing_written(subject_dir, planes)
 
 
@@ -372,7 +372,9 @@ def test_a_run_with_both_kinds_of_masks_is_refused(derivatives, tmp_path, capsys
     add_cropped_segmentation(planes["run-01"].parents[4], planes["run-01"], -2, 3)
     config = default_masks_config(tmp_path, subject_dir)
     run_command("--config", config, "--dry-run")
-    assert "ses-1 run-01: masks in both" in capsys.readouterr().out
+    assert (
+        f"ses-1 run-01: masks in more than one of {SEG}, {CROPPED_SEG}" in capsys.readouterr().out
+    )
     with pytest.raises(SystemExit, match="1 run\\(s\\) with masks got no traces"):
         run_command("--config", config)
     assert not (planes["run-01"] / "F.npy").exists()
@@ -397,7 +399,82 @@ def test_mask_alternatives_must_be_paired():
 
 
 def test_uncrop_refuses_masks_that_are_not_the_crop_s_size():
-    from mini2p_preprocessing.extraction import uncrop
+    from mini2p_preprocessing.extraction import CropRecord, uncrop
 
     with pytest.raises(ValueError, match="not the size of their crop"):
-        uncrop(np.zeros((5, 5), np.int32), np.zeros((5, 5)), CROP)
+        uncrop(np.zeros((5, 5), np.int32), np.zeros((5, 5)), CropRecord(**CROP))
+
+
+@pytest.mark.parametrize("record", [{"columns": [4, 51], "full_shape": [40, 56]},
+                                    {**CROP, "rows": [3, 41]}, "not json"])  # fmt: skip
+def test_a_malformed_crop_record_refuses_the_run_and_the_review_pdf_is_still_written(
+    derivatives, tmp_path, capsys, record
+):
+    subject_dir, planes = derivatives
+    run_dir = planes["run-02"].parents[4]
+    add_cropped_segmentation(run_dir, planes["run-02"], 0, 0)
+    text = record if isinstance(record, str) else json.dumps(record)
+    (run_dir / CROPPED_IMAGE).with_name("meanImg_cropped_fixed_contrast_settings.json").write_text(
+        text
+    )
+    with pytest.raises(SystemExit):
+        run_command("--config", default_masks_config(tmp_path, subject_dir))
+    assert "is not a crop record" in capsys.readouterr().out
+    assert next(subject_dir.glob("mask_alignment_*.pdf")).stat().st_size > 0
+
+
+def test_a_run_already_extracted_from_one_of_two_mask_sets_is_kept(derivatives, tmp_path):
+    subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()
+    config = default_masks_config(tmp_path, subject_dir)
+    run_command("--config", config)  # run-01 extracted from its whole-image masks
+    add_cropped_segmentation(planes["run-01"].parents[4], planes["run-01"], -2, 3)
+    run_command("--config", config)  # not refused: its extraction is current
+    summary = json.loads(next(subject_dir.glob("cellpose_extraction_summary_*.json")).read_text())
+    assert {r["run"]: r["status"] for r in summary["runs"]}["run-01"] == "existing"
+    with pytest.raises(SystemExit, match="got no traces"):  # but replacing it is ambiguous
+        run_command("--config", config, "--overwrite")
+
+
+def test_setting_only_the_seg_file_keeps_the_whole_image_as_its_image():
+    from mini2p_preprocessing.batch import BatchSettings
+
+    settings = BatchSettings(
+        raw_subject_dir="/r", derivatives_subject_dir="/d", session_first=1, session_last=1,
+        source_substring="", cellpose_seg="my_seg.npy",
+    )  # fmt: skip
+    assert settings.cellpose_masks == [("my_seg.npy", IMAGE)]
+
+
+def test_the_qc_notebook_s_cropped_image_uses_its_own_crop_record(tmp_path):
+    from mini2p_preprocessing.extraction import load_crop_record
+
+    image = tmp_path / "meanImg_cropped_green_contrast.png"
+    (tmp_path / "meanImg_cropped.json").write_text(json.dumps(CROP))
+    assert load_crop_record(image).rows == (3, 37)
+    assert load_crop_record(tmp_path / "meanImg_green_functional_contrast.png") is None
+
+
+def test_a_wide_crop_border_does_not_lower_the_alignment_scores(rng):
+    """Scored on the crop alone, cropped masks match as well as whole-image ones do."""
+    from mini2p_preprocessing.alignment import align_labels
+    from mini2p_preprocessing.extraction import CropRecord, uncrop
+    from tests.conftest import textured_image
+
+    plane = textured_image(rng, shape=(160, 160)) + rng.normal(0, 0.6, (160, 160))
+    drawn_on = offset(plane, -2, 3) + rng.normal(0, 0.6, (160, 160))
+    labels = np.zeros((160, 160), np.int32)
+    labels[60:66, 60:66] = 1
+    labels = offset(labels, -2, 3)
+    limits = dict(max_shift_px=10, tolerance_px=2, min_correlation=0.3, min_retained_fraction=0.5,
+                  background_sigma_px=12.0)  # fmt: skip
+    _, whole = align_labels(labels, drawn_on, plane, **limits)
+    crop = CropRecord(rows=(30, 154), columns=(25, 150), full_shape=(160, 160))  # wide margins
+    region = (slice(*crop.rows), slice(*crop.columns))
+    masks = uncrop(labels[region], drawn_on[region], crop)
+    _, cropped = align_labels(masks.labels, masks.image, plane, mask_valid=masks.covered, **limits)
+    assert (cropped["dy"], cropped["dx"]) == (whole["dy"], whole["dx"]) == (2, -3)
+    assert cropped["rank_correlation_after"] > whole["rank_correlation_after"] - 0.05
+    assert min(cropped["quadrant_fits"]) > min(whole["quadrant_fits"]) - 0.05
+    _, flat_border = align_labels(masks.labels, masks.image, plane, **limits)  # scored everywhere
+    assert flat_border["rank_correlation_after"] < cropped["rank_correlation_after"] - 0.1

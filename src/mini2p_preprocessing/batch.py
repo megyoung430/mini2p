@@ -94,6 +94,19 @@ class BatchSettings(BaseModel):
     cellpose_seg: tuple[str, ...] = tuple(seg for seg, _ in DEFAULT_CELLPOSE_MASKS)
     cellpose_image: tuple[str, ...] = tuple(image for _, image in DEFAULT_CELLPOSE_MASKS)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _pair_one_set_key(cls, data: object) -> object:
+        """A config setting only one of cellpose_seg and cellpose_image pairs it with the
+        default's first (whole mean image) entry, as when each was one path."""
+        if isinstance(data, dict):
+            given = [key for key in ("cellpose_seg", "cellpose_image") if key in data]
+            if len(given) == 1:
+                other = "cellpose_image" if given == ["cellpose_seg"] else "cellpose_seg"
+                index = 1 if other == "cellpose_image" else 0
+                data = {**data, other: DEFAULT_CELLPOSE_MASKS[0][index]}
+        return data
+
     @field_validator("cellpose_seg", "cellpose_image", mode="before")
     @classmethod
     def _one_or_more(cls, value: object) -> object:

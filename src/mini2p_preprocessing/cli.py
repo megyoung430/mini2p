@@ -505,7 +505,7 @@ def extract_batch_main(argv: list[str] | None = None) -> None:
         request = load_request(args.config)
     except (ValueError, FileNotFoundError) as error:
         parser.error(str(error))
-    checks = check_masks(request)
+    checks = check_masks(request, args.overwrite)
     with_masks = [c for c in checks if c.seg_found]
     print(f"{len(with_masks)} of {len(checks)} runs have masks")
     if args.dry_run:
@@ -513,8 +513,9 @@ def extract_batch_main(argv: list[str] | None = None) -> None:
             print(f"  ses-{c.session} {c.run}: {c.state} {c.seg_file}")
         return
     if not with_masks:
-        parser.error(f"no run has masks at run-XX/ {' or '.join(request.batch.cellpose_seg)} "
-                     f"in {request.exports.run_subdir}; check [batch] cellpose_seg")  # fmt: skip
+        tried = " or ".join(f"run-XX/{seg}" for seg in request.batch.cellpose_seg)
+        parser.error(f"no run of {request.exports.run_subdir} has masks at {tried}; check "
+                     "[batch] cellpose_seg")  # fmt: skip
     rows = extract_request(request, args.overwrite)
     print(format_report(rows))
     summary = write_request_summary(rows, request)

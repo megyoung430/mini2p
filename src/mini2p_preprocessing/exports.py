@@ -382,6 +382,29 @@ def save_contrast_choice(
 CROPPED_RECORD_JSON = "meanImg_cropped.json"
 
 
+def qc_cropped_paths(plane_dir: Path) -> dict[str, Path]:
+    """The QC notebook's hand-tuned cropped mean images and the record of their crop."""
+    plane_dir = Path(plane_dir)
+    paths = {"crop JSON": plane_dir / CROPPED_RECORD_JSON}
+    for name in ("green", "red"):
+        paths[f"{name} PNG"] = plane_dir / f"meanImg_cropped_{name}_contrast.png"
+        paths[f"{name} raw TIFF"] = plane_dir / f"meanImg_cropped_{name}_raw.tif"
+    return paths
+
+
+def _crop_record_names() -> dict[str, str]:
+    """Each cropped mean image's file name, and the name of the record of its crop."""
+    names = {}
+    for paths, record in ((cropped_export_paths(Path()), "settings JSON"),
+                          (qc_cropped_paths(Path()), "crop JSON")):  # fmt: skip
+        names |= {p.name: paths[record].name for key, p in paths.items() if key != record}
+    return names
+
+
+# A cropped mean image (by file name) and the record of its crop written beside it.
+CROP_RECORD_OF = _crop_record_names()
+
+
 def crop_within(region: tuple[slice, slice], shape: tuple[int, int]) -> tuple[slice, slice]:
     """*region* as plain-int, step-1 slices that lie inside an image of *shape*.
 
@@ -444,10 +467,8 @@ def save_cropped_contrast_choice(
         cropped[name] = np.asarray(raw)[rows, cols]
         displays[name], record[name] = scaled_with_record(cropped[name], contrast)
     text = json.dumps(record, indent=2)
-    paths = {"crop JSON": plane_dir / CROPPED_RECORD_JSON}
+    paths = qc_cropped_paths(plane_dir)
     for name in ("green", "red"):
-        paths[f"{name} PNG"] = plane_dir / f"meanImg_cropped_{name}_contrast.png"
-        paths[f"{name} raw TIFF"] = plane_dir / f"meanImg_cropped_{name}_raw.tif"
         plt.imsave(paths[f"{name} PNG"], displays[name], cmap="gray", vmin=0, vmax=1)
         tifffile.imwrite(paths[f"{name} raw TIFF"], cropped[name].astype(np.float32))
     paths["crop JSON"].write_text(text)

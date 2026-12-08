@@ -42,6 +42,7 @@ from .exports import (
 from .extraction import (
     EXTRACTION_RECORD,
     ExtractionRefused,
+    crop_record_key,
     file_sha256,
     load_cellpose_labels,
     masks_in_full_frame,
@@ -91,6 +92,7 @@ def extraction_key(seg_file: Path, mask_image: Path, settings: PipelineSettings)
         "seg_sha256": file_sha256(seg_file),
         "mask_image": str(Path(mask_image).resolve()),
         "mask_image_sha256": file_sha256(mask_image),
+        **crop_record_key(mask_image),
         "fluorescence_settings": json.loads(settings.fluorescence.model_dump_json()),
         "diameter_px": settings.registration.diameter_px,
     }
@@ -228,16 +230,33 @@ def variant_runs(
 MaskFiles = Sequence[tuple[str, str]]  # (seg file, image) alternatives relative to run-XX/
 
 
-def choose_masks(run_dir: Path, masks: MaskFiles) -> tuple[Path, Path, str | None]:
-    """The seg file and image of the one alternative of *masks* found in *run_dir* (the
-    first if none is), and why it cannot be used if more than one is found."""
+def choose_masks(
+    plane_dir: Path, run_dir: Path, masks: MaskFiles, settings: PipelineSettings, overwrite: bool
+) -> tuple[Path, Path, str | None]:
+    """The seg file and image of the alternative of *masks* a run has (the first if it has
+    none), and why it cannot be used if the run has more than one. A run with several is
+    still fine when its batch run is unfinished (it is skipped for that), or when the plane
+    was already extracted from one of them with the current files and settings (it is kept,
+    unless *overwrite*)."""
+    if isinstance(masks, str) or any(len(pair) != 2 for pair in masks):
+        raise TypeError(f"masks must be (seg file, image) pairs, not {masks!r}")
     candidates = [(run_dir / seg, run_dir / image) for seg, image in masks]
     found = [pair for pair in candidates if pair[0].is_file()]
-    seg, image = (found or candidates)[0]
-    if len(found) > 1:
-        names = " and ".join(str(Path(s).relative_to(run_dir)) for s, _ in found)
-        return seg, image, f"masks in both {names}; keep one set so the run's masks are clear"
-    return seg, image, None
+    if len(found) <= 1:
+        return *(found or candidates)[0], None
+    if unfinished_batch_status(variant_dir_of(plane_dir)) is not None:
+        return *found[0], None
+    record = _read_record(plane_dir)
+    for seg, image in found:
+        if (
+            not overwrite
+            and image.is_file()
+            and compare_record(record, extraction_key(seg, image, settings)) == "current"
+        ):
+            return seg, image, None
+    names = ", ".join(str(seg.relative_to(run_dir) if seg.is_relative_to(run_dir) else seg)
+                      for seg, _ in found)  # fmt: skip
+    return *found[0], f"masks in more than one of {names}; keep one set"
 
 
 def extract_run_from(
@@ -248,9 +267,8 @@ def extract_run_from(
     overwrite: bool,
     row: dict,
 ) -> dict:
-    """:func:`extract_run` with the alternative of *masks* the run has (:func:`choose_masks`);
-    a run with more than one fails."""
-    seg, image, ambiguous = choose_masks(run_dir, masks)
+    """:func:`extract_run` with the alternative of *masks* the run has (:func:`choose_masks`)."""
+    seg, image, ambiguous = choose_masks(plane_dir, run_dir, masks, settings, overwrite)
     if ambiguous is not None:
         return {**row, "seg_file": str(seg), "mask_image": str(image), "status": "failed",
                 "error": ambiguous}  # fmt: skip
@@ -375,14 +393,16 @@ class MaskCheck:
         return found
 
 
-def check_masks(request: ConfigRequest) -> list[MaskCheck]:
+def check_masks(request: ConfigRequest, overwrite: bool = False) -> list[MaskCheck]:
     """Whether each run of *request* has one of the ``[batch] cellpose_seg`` alternatives in
     its ``run-XX/``, the image it was drawn on and a finished batch run. Extraction checks
     more (the alignment, masks from another TIFF, an earlier extraction from other masks)."""
     checks = []
     for run in request.runs:
         variant_dir = variant_dir_of(run.plane_dir)
-        seg, image, ambiguous = choose_masks(run_dir_of(variant_dir), request.batch.cellpose_masks)
+        seg, image, ambiguous = choose_masks(run.plane_dir, run_dir_of(variant_dir),
+                                             request.batch.cellpose_masks, request.settings,
+                                             overwrite)  # fmt: skip
         checks.append(MaskCheck(run.session, run.run_name, seg, image, seg.is_file(),
                                 image.is_file(), unfinished_batch_status(variant_dir),
                                 ambiguous))  # fmt: skip
@@ -486,12 +506,11 @@ def load_review_images(row: dict, contrast: Contrast) -> dict:
     if row["mask_image"] and Path(row["mask_image"]).is_file():
         found["reference"] = load_reference_image(row["mask_image"])
         if found["segmented"] is not None:  # masks drawn on a crop: shown in the full frame
-            # A crop record that cannot be read failed the extraction, which the page says;
-            # the masks are then shown as drawn.
+            # A crop record that cannot be read also refuses the extraction, which the page
+            # says; the masks are then shown as drawn.
             with contextlib.suppress(FileNotFoundError, ValueError):
-                found["segmented"], found["reference"], _ = masks_in_full_frame(
-                    found["segmented"], row["mask_image"]
-                )
+                masks = masks_in_full_frame(found["segmented"], row["mask_image"])
+                found["segmented"], found["reference"] = masks.labels, masks.image
     if row["status"] in {"extracted", "existing"}:
         found["extracted"] = load_plane_traces(plane_dir).labels
     return found
@@ -511,8 +530,9 @@ def draw_review_page(row: dict, images: dict):
             axes[0].axis("off")
         if images["segmented"].shape == images["plane"].shape:
             plot_masks_on(images["plane"], images["segmented"], axes[1], "Same masks, unshifted")
-        else:  # masks on a crop whose record could not be read
+        else:  # masks not the plane's size (e.g. on a crop whose record cannot be read)
             axes[1].axis("off")
+            axes[1].set_title("Masks not the size of this plane")
     else:
         for ax in axes:
             ax.axis("off")
