@@ -312,3 +312,92 @@ def test_the_config_request_extracts_what_extract_all_does(derivatives, tmp_path
     by_hand = extract(subject_dir, overwrite=True)  # what the notebook's cell did before
     fields = ("run", "status", "dy", "dx", "n_rois", "source_check")
     assert [[r[f] for f in fields] for r in by_config] == [[r[f] for f in fields] for r in by_hand]
+
+
+# ---- masks drawn on the cropped mean image -----------------------------------------
+CROPPED_SEG = "suite2p/plane0/meanImg_cropped_green_functional_contrast_seg.npy"
+CROPPED_IMAGE = "suite2p/plane0/meanImg_cropped_green_functional_contrast.png"
+CROP = {"rows": [3, 37], "columns": [4, 51], "full_shape": [40, 56]}
+
+
+def add_cropped_segmentation(run_dir, plane, dy, dx, record=True):
+    """Masks drawn on the run's other registration's mean image cropped as the exports crop
+    it (CROP), with the crop record the exports write beside it."""
+    (run_dir / "suite2p" / "plane0").mkdir(parents=True, exist_ok=True)
+    ops = np.load(plane / "ops.npy", allow_pickle=True).item()
+    (r0, r1), (c0, c1) = CROP["rows"], CROP["columns"]
+    as_contrast_png(offset(ops["meanImg"], dy, dx)[r0:r1, c0:c1], run_dir / CROPPED_IMAGE)
+    labels = offset(label_image(), dy, dx)[r0:r1, c0:c1]
+    np.save(run_dir / CROPPED_SEG, {"masks": labels}, allow_pickle=True)
+    if record:
+        (run_dir / CROPPED_IMAGE).with_name("meanImg_cropped_fixed_contrast_settings.json"
+                                            ).write_text(json.dumps(CROP))  # fmt: skip
+
+
+def default_masks_config(tmp_path, subject_dir):
+    """A config that leaves [batch] cellpose_seg and cellpose_image at their defaults."""
+    config = batch_config(tmp_path, subject_dir)
+    text = re.sub(r"cellpose_(seg|image) = .*\n", "", config.read_text())
+    config.write_text(text)
+    return config
+
+
+def test_masks_drawn_on_the_cropped_image_are_extracted_in_the_full_frame(derivatives, tmp_path,
+                                                                        capsys):  # fmt: skip
+    from mini2p_preprocessing.plane import load_plane_traces
+
+    subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()
+    add_cropped_segmentation(planes["run-02"].parents[4], planes["run-02"], -2, 3)
+    config = default_masks_config(tmp_path, subject_dir)
+    run_command("--config", config, "--dry-run")
+    assert re.search(r"ses-1 run-02: masks .*" + re.escape(CROPPED_SEG), capsys.readouterr().out)
+    run_command("--config", config)
+    summary = json.loads(next(subject_dir.glob("cellpose_extraction_summary_*.json")).read_text())
+    row = {r["run"]: r for r in summary["runs"]}["run-02"]
+    assert row["status"] == "extracted" and (row["dy"], row["dx"]) == (2, -3)
+    assert row["seg_file"].endswith(CROPPED_SEG)
+    # back on the cells of the plane, exactly where uncropped masks would put them
+    extracted = load_plane_traces(planes["run-02"]).labels  # numbered 1..n by the extraction
+    np.testing.assert_array_equal(extracted > 0, label_image() > 0)
+    assert len(np.unique(extracted[extracted > 0])) == 3
+    record = json.loads((planes["run-02"] / "cellpose_extraction.json").read_text())
+    assert record["mask_alignment"]["drawn_on_crop"] == {"rows": [3, 37], "columns": [4, 51]}
+    assert next(subject_dir.glob("mask_alignment_*.pdf")).stat().st_size > 0
+
+
+def test_a_run_with_both_kinds_of_masks_is_refused(derivatives, tmp_path, capsys):
+    subject_dir, planes = derivatives
+    (planes["run-03"].parents[4] / SEG).unlink()
+    add_cropped_segmentation(planes["run-01"].parents[4], planes["run-01"], -2, 3)
+    config = default_masks_config(tmp_path, subject_dir)
+    run_command("--config", config, "--dry-run")
+    assert "ses-1 run-01: masks in both" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="1 run\\(s\\) with masks got no traces"):
+        run_command("--config", config)
+    assert not (planes["run-01"] / "F.npy").exists()
+
+
+def test_cropped_masks_without_their_crop_record_are_refused(derivatives, tmp_path, capsys):
+    subject_dir, planes = derivatives
+    add_cropped_segmentation(planes["run-02"].parents[4], planes["run-02"], 0, 0, record=False)
+    with pytest.raises(SystemExit):
+        run_command("--config", default_masks_config(tmp_path, subject_dir))
+    assert "crop record" in capsys.readouterr().out
+    assert not (planes["run-02"] / "F.npy").exists()
+
+
+def test_mask_alternatives_must_be_paired():
+    from mini2p_preprocessing.batch import BatchSettings
+
+    with pytest.raises(ValueError, match="paired by position"):
+        BatchSettings(raw_subject_dir="/r", derivatives_subject_dir="/d", session_first=1,
+                      session_last=1, source_substring="", cellpose_seg=["a", "b"],
+                      cellpose_image="c")  # fmt: skip
+
+
+def test_uncrop_refuses_masks_that_are_not_the_crop_s_size():
+    from mini2p_preprocessing.extraction import uncrop
+
+    with pytest.raises(ValueError, match="not the size of their crop"):
+        uncrop(np.zeros((5, 5), np.int32), np.zeros((5, 5)), CROP)

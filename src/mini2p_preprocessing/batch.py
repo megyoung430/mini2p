@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator, model_validator
 
 from .config import (
     DISTORTION_SUBDIRS,
@@ -48,6 +48,20 @@ SESSION_PATTERN = re.compile(r"^ses-(\d+)_")
 RUN_NAME = re.compile(r"run-\d{2,}")
 ACQUISITION_PATTERN = re.compile(r"(\d+)$")
 Action = Literal["run", "skip", "conflict"]
+
+
+# Each run's Cellpose masks and the image they were drawn on, relative to run-XX/: on the
+# whole registered mean image, or on its crop to the region no frame's shifts wrap into.
+DEFAULT_CELLPOSE_MASKS = (
+    (
+        "suite2p/plane0/meanImg_green_functional_contrast_seg.npy",
+        "suite2p/plane0/meanImg_green_functional_contrast.png",
+    ),
+    (
+        "suite2p/plane0/meanImg_cropped_green_functional_contrast_seg.npy",
+        "suite2p/plane0/meanImg_cropped_green_functional_contrast.png",
+    ),
+)
 
 
 class BatchSettings(BaseModel):
@@ -75,9 +89,29 @@ class BatchSettings(BaseModel):
     # the frame-order check rereads every stage, so it is off unless asked for.
     save_qc: bool = True
     qc_frame_order: bool = False
-    # Cellpose masks for run-XX and the image they were drawn on, relative to run-XX/.
-    cellpose_seg: str = "suite2p/plane0/meanImg_green_functional_contrast_seg.npy"
-    cellpose_image: str = "suite2p/plane0/meanImg_green_functional_contrast.png"
+    # Cellpose masks for run-XX and the image they were drawn on, relative to run-XX/: one
+    # path each, or lists of alternatives paired by position (each run uses the one it has).
+    cellpose_seg: tuple[str, ...] = tuple(seg for seg, _ in DEFAULT_CELLPOSE_MASKS)
+    cellpose_image: tuple[str, ...] = tuple(image for _, image in DEFAULT_CELLPOSE_MASKS)
+
+    @field_validator("cellpose_seg", "cellpose_image", mode="before")
+    @classmethod
+    def _one_or_more(cls, value: object) -> object:
+        return (value,) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _masks_paired(self) -> BatchSettings:
+        if not self.cellpose_seg or len(self.cellpose_seg) != len(self.cellpose_image):
+            raise ValueError(
+                "cellpose_seg and cellpose_image must name the same number of files, paired by "
+                f"position: {list(self.cellpose_seg)} and {list(self.cellpose_image)}"
+            )
+        return self
+
+    @property
+    def cellpose_masks(self) -> list[tuple[str, str]]:
+        """(seg file, image) alternatives relative to run-XX/, in order."""
+        return list(zip(self.cellpose_seg, self.cellpose_image, strict=True))
 
     @model_validator(mode="after")
     def _one_way_to_choose_tiffs(self) -> BatchSettings:

@@ -7,9 +7,11 @@ own full registration. The masks are aligned onto each variant before extraction
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +44,7 @@ from .extraction import (
     ExtractionRefused,
     file_sha256,
     load_cellpose_labels,
+    masks_in_full_frame,
     run_cellpose_extraction,
 )
 from .plane import load_plane_traces
@@ -222,16 +225,48 @@ def variant_runs(
     return sorted(runs, key=lambda r: (r.session, r.run))
 
 
+MaskFiles = Sequence[tuple[str, str]]  # (seg file, image) alternatives relative to run-XX/
+
+
+def choose_masks(run_dir: Path, masks: MaskFiles) -> tuple[Path, Path, str | None]:
+    """The seg file and image of the one alternative of *masks* found in *run_dir* (the
+    first if none is), and why it cannot be used if more than one is found."""
+    candidates = [(run_dir / seg, run_dir / image) for seg, image in masks]
+    found = [pair for pair in candidates if pair[0].is_file()]
+    seg, image = (found or candidates)[0]
+    if len(found) > 1:
+        names = " and ".join(str(Path(s).relative_to(run_dir)) for s, _ in found)
+        return seg, image, f"masks in both {names}; keep one set so the run's masks are clear"
+    return seg, image, None
+
+
+def extract_run_from(
+    plane_dir: Path,
+    run_dir: Path,
+    masks: MaskFiles,
+    settings: PipelineSettings,
+    overwrite: bool,
+    row: dict,
+) -> dict:
+    """:func:`extract_run` with the alternative of *masks* the run has (:func:`choose_masks`);
+    a run with more than one fails."""
+    seg, image, ambiguous = choose_masks(run_dir, masks)
+    if ambiguous is not None:
+        return {**row, "seg_file": str(seg), "mask_image": str(image), "status": "failed",
+                "error": ambiguous}  # fmt: skip
+    return extract_run(plane_dir, run_dir, seg, image, settings, overwrite, row)
+
+
 def extract_runs(
     runs: list[RunPlane],
     variant: str,
-    seg_relative: str,
-    image_relative: str,
+    masks: MaskFiles,
     settings: PipelineSettings,
     overwrite: bool = False,
     qc_contrast: Contrast | None = None,
 ) -> list[dict]:
-    """Extract each of *runs* (``run-XX/<variant>`` planes) from ``run-XX/<seg_relative>``.
+    """Extract each of *runs* (``run-XX/<variant>`` planes) from the alternative of *masks*
+    (paths relative to ``run-XX/``) it has.
 
     With *qc_contrast*, each newly extracted plane also gets the QC notebook's fluorescence
     plots in its ``quality_control/fluorescence/`` (mean image at that contrast); the row's
@@ -241,17 +276,7 @@ def extract_runs(
     for run in runs:
         run_dir = run_dir_of(variant_dir_of(run.plane_dir))
         row = summary_row(run.session, run.run_name, variant, run.plane_dir)
-        rows.append(
-            extract_run(
-                run.plane_dir,
-                run_dir,
-                run_dir / seg_relative,
-                run_dir / image_relative,
-                settings,
-                overwrite,
-                row,
-            )
-        )
+        rows.append(extract_run_from(run.plane_dir, run_dir, masks, settings, overwrite, row))
         if qc_contrast is not None and rows[-1]["status"] == "extracted":
             rows[-1]["fluorescence_qc"] = fluorescence_qc_status(
                 run.plane_dir, settings, qc_contrast
@@ -274,10 +299,11 @@ def extract_all(
     alignment: MotionSource = "auto",
     qc_contrast: Contrast | None = None,
 ) -> list[dict]:
-    """:func:`extract_runs` for every :func:`variant_runs` plane."""
+    """:func:`extract_runs` for every :func:`variant_runs` plane, from
+    ``run-XX/<seg_relative>`` drawn on ``run-XX/<image_relative>``."""
     runs = variant_runs(subject_dir, first_session, last_session, variant, expected_runs,
                         alignment)  # fmt: skip
-    return extract_runs(runs, variant, seg_relative, image_relative, settings, overwrite,
+    return extract_runs(runs, variant, [(seg_relative, image_relative)], settings, overwrite,
                         qc_contrast)  # fmt: skip
 
 
@@ -335,28 +361,31 @@ class MaskCheck:
     seg_found: bool
     image_found: bool
     unfinished: str | None  # the batch status of a run not yet complete
+    ambiguous: str | None  # why the masks cannot be chosen (more than one alternative found)
 
     @property
     def state(self) -> str:
         found = "masks" if self.seg_found else "no masks"
         if self.unfinished is not None:
             return f"{found}, but batch run {self.unfinished} (skipped)"
+        if self.ambiguous is not None:
+            return f"{self.ambiguous} (will fail)"
         if self.seg_found and not self.image_found:
             return "masks, but no mask image (will fail)"
         return found
 
 
 def check_masks(request: ConfigRequest) -> list[MaskCheck]:
-    """Whether each run of *request* has ``run-XX/<cellpose_seg>``, the image they were drawn
-    on (``run-XX/<cellpose_image>``) and a finished batch run. Extraction checks more (masks
-    from another TIFF, an earlier extraction from other masks)."""
+    """Whether each run of *request* has one of the ``[batch] cellpose_seg`` alternatives in
+    its ``run-XX/``, the image it was drawn on and a finished batch run. Extraction checks
+    more (the alignment, masks from another TIFF, an earlier extraction from other masks)."""
     checks = []
     for run in request.runs:
         variant_dir = variant_dir_of(run.plane_dir)
-        run_dir = run_dir_of(variant_dir)
-        seg, image = run_dir / request.batch.cellpose_seg, run_dir / request.batch.cellpose_image
+        seg, image, ambiguous = choose_masks(run_dir_of(variant_dir), request.batch.cellpose_masks)
         checks.append(MaskCheck(run.session, run.run_name, seg, image, seg.is_file(),
-                                image.is_file(), unfinished_batch_status(variant_dir)))  # fmt: skip
+                                image.is_file(), unfinished_batch_status(variant_dir),
+                                ambiguous))  # fmt: skip
     return checks
 
 
@@ -370,9 +399,8 @@ def runs_not_extracted(rows: list[dict], checks: list[MaskCheck]) -> list[dict]:
 def extract_request(request: ConfigRequest, overwrite: bool = False) -> list[dict]:
     """:func:`extract_runs` for the runs and masks of *request*, with the fluorescence QC
     plots if ``[batch] save_qc``."""
-    return extract_runs(request.runs, request.exports.run_subdir, request.batch.cellpose_seg,
-                        request.batch.cellpose_image, request.settings, overwrite,
-                        request.qc_contrast)  # fmt: skip
+    return extract_runs(request.runs, request.exports.run_subdir, request.batch.cellpose_masks,
+                        request.settings, overwrite, request.qc_contrast)  # fmt: skip
 
 
 def write_request_summary(rows: list[dict], request: ConfigRequest) -> Path:
@@ -457,6 +485,13 @@ def load_review_images(row: dict, contrast: Contrast) -> dict:
         found["segmented"] = load_cellpose_labels(row["seg_file"])
     if row["mask_image"] and Path(row["mask_image"]).is_file():
         found["reference"] = load_reference_image(row["mask_image"])
+        if found["segmented"] is not None:  # masks drawn on a crop: shown in the full frame
+            # A crop record that cannot be read failed the extraction, which the page says;
+            # the masks are then shown as drawn.
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                found["segmented"], found["reference"], _ = masks_in_full_frame(
+                    found["segmented"], row["mask_image"]
+                )
     if row["status"] in {"extracted", "existing"}:
         found["extracted"] = load_plane_traces(plane_dir).labels
     return found
@@ -474,7 +509,10 @@ def draw_review_page(row: dict, images: dict):
             plot_masks_on(images["reference"], images["segmented"], axes[0], "Masks as drawn")
         else:
             axes[0].axis("off")
-        plot_masks_on(images["plane"], images["segmented"], axes[1], "Same masks, unshifted")
+        if images["segmented"].shape == images["plane"].shape:
+            plot_masks_on(images["plane"], images["segmented"], axes[1], "Same masks, unshifted")
+        else:  # masks on a crop whose record could not be read
+            axes[1].axis("off")
     else:
         for ax in axes:
             ax.axis("off")

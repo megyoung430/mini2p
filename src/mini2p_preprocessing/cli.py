@@ -483,7 +483,8 @@ def extract_batch_main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="For every registered run of [exports] run_subdir in the session range "
         "that has its Cellpose masks (run-XX/<[batch] cellpose_seg>, drawn on "
-        "<cellpose_image>): align the masks onto the run's mean image and extract stat, F, "
+        "<cellpose_image>; either may list alternatives, such as masks drawn on the whole or "
+        "the cropped mean image): align the masks onto the run's mean image and extract stat, F, "
         "Fneu, iscell, spks and the red traces into its suite2p/plane0 (as the batch "
         "notebook's extraction cell); then a summary and a mask-alignment PDF in the subject "
         "folder. Runs extracted before from the same masks and settings are kept. Exits with "
@@ -512,8 +513,8 @@ def extract_batch_main(argv: list[str] | None = None) -> None:
             print(f"  ses-{c.session} {c.run}: {c.state} {c.seg_file}")
         return
     if not with_masks:
-        parser.error(f"no run has masks at run-XX/{request.batch.cellpose_seg} in "
-                     f"{request.exports.run_subdir}; check [batch] cellpose_seg")  # fmt: skip
+        parser.error(f"no run has masks at run-XX/ {' or '.join(request.batch.cellpose_seg)} "
+                     f"in {request.exports.run_subdir}; check [batch] cellpose_seg")  # fmt: skip
     rows = extract_request(request, args.overwrite)
     print(format_report(rows))
     summary = write_request_summary(rows, request)

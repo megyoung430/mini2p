@@ -253,14 +253,78 @@ def write_extraction(
     _replace_files(plane_dir, arrays, record, remove=() if two_channel else RED_TRACE_FILES)
 
 
+# A cropped mean image and the record of its crop beside it, by the names the exports
+# (meanImg_cropped_fixed_contrast_settings.json) and the QC notebook (meanImg_cropped.json)
+# write them under.
+CROP_RECORD_OF = {
+    "meanImg_cropped_green_functional_contrast.png": "meanImg_cropped_fixed_contrast_settings.json",
+    "meanImg_cropped_red_structural_contrast.png": "meanImg_cropped_fixed_contrast_settings.json",
+    "meanImg_cropped_green_contrast.png": "meanImg_cropped.json",
+    "meanImg_cropped_red_contrast.png": "meanImg_cropped.json",
+}
+
+
+def load_crop_record(mask_image: Path) -> dict | None:
+    """The crop of a cropped mean image (rows, columns, full_shape), or None for an image
+    that is not one of the cropped mean images (:data:`CROP_RECORD_OF`).
+
+    Raises:
+        FileNotFoundError: If it is a cropped image but its crop record is missing.
+    """
+    record_name = CROP_RECORD_OF.get(Path(mask_image).name)
+    if record_name is None:
+        return None
+    path = Path(mask_image).with_name(record_name)
+    if not path.is_file():
+        raise FileNotFoundError(f"{Path(mask_image).name} is a cropped mean image, but its crop "
+                                f"record {path} is missing")  # fmt: skip
+    return json.loads(path.read_text())
+
+
+def uncrop(labels: np.ndarray, image: np.ndarray, crop: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Masks drawn on a cropped image, and the image, put back in the full frame the crop
+    was taken from; the image outside the crop is filled with its median (no structure).
+
+    Raises:
+        ValueError: If the masks or the image are not the size of the crop.
+    """
+    (r0, r1), (c0, c1) = crop["rows"], crop["columns"]
+    full_shape = tuple(int(n) for n in crop["full_shape"])
+    for name, array in (("masks", labels), ("image", image)):
+        if array.shape != (r1 - r0, c1 - c0):
+            raise ValueError(f"The {name} ({array.shape}) are not the size of their crop, rows "
+                             f"{r0}-{r1 - 1} and columns {c0}-{c1 - 1}")  # fmt: skip
+    full_labels = np.zeros(full_shape, labels.dtype)
+    full_labels[r0:r1, c0:c1] = labels
+    full_image = np.full(full_shape, np.median(image), np.float32)
+    full_image[r0:r1, c0:c1] = image
+    return full_labels, full_image
+
+
+def masks_in_full_frame(
+    labels: np.ndarray, mask_image: Path
+) -> tuple[np.ndarray, np.ndarray, dict | None]:
+    """The masks, the image they were drawn on, and its crop (None if not cropped): masks
+    drawn on a cropped mean image are put back in the full frame (:func:`uncrop`)."""
+    image = load_reference_image(mask_image)
+    crop = load_crop_record(mask_image)
+    if crop is None:
+        return labels, image, None
+    return *uncrop(labels, image, crop), crop
+
+
 def align_to_plane(
     labels: np.ndarray, mask_image: Path, ops: dict, settings: PipelineSettings
 ) -> tuple[np.ndarray, dict]:
-    """Shift masks drawn on ``mask_image`` onto this plane's own mean image."""
-    return align_masks(
-        labels, load_reference_image(mask_image), ops, settings.fluorescence,
-        settings.registration.diameter_px,
-    )  # fmt: skip
+    """Shift masks drawn on ``mask_image`` (whole or a cropped mean image) onto this
+    plane's own mean image."""
+    labels, image, crop = masks_in_full_frame(labels, mask_image)
+    aligned, report = align_masks(
+        labels, image, ops, settings.fluorescence, settings.registration.diameter_px
+    )
+    if crop is not None:
+        report["drawn_on_crop"] = {"rows": crop["rows"], "columns": crop["columns"]}
+    return aligned, report
 
 
 def align_masks(
